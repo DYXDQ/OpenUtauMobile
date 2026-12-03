@@ -1,6 +1,4 @@
 ﻿using System;
-using System.Collections.Generic;
-using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
 using System.Reflection;
@@ -11,11 +9,11 @@ using Avalonia.Styling;
 using OpenUtau.Api;
 using OpenUtau.Classic;
 using OpenUtau.Core;
-using OpenUtau.Core.Ustx;
 using OpenUtau.Core.Util;
 using OpenUtauMobile.Helpers;
 using OpenUtauMobile.Services;
 using OpenUtauMobile.Services.Dialogs;
+using OpenUtauMobile.Services.SingerPlugins;
 using OpenUtauMobile.Themes.OpenUtauMobile.Runtime;
 using ReactiveUI.Fody.Helpers;
 using Serilog;
@@ -59,7 +57,7 @@ public class SplashScreenViewModel : NavigateViewModelBase, IDisposable
         TaskScheduler mainScheduler = TaskScheduler.FromCurrentSynchronizationContext();
         DocManager.Inst.PostOnUIThread = action => Avalonia.Threading.Dispatcher.UIThread.Post(action);
 
-        await Task.Run(() =>
+        await Task.Run(async () =>
         {
             Log.Information("==========开始初始化OpenUtau后端==========");
 
@@ -105,7 +103,11 @@ public class SplashScreenViewModel : NavigateViewModelBase, IDisposable
                 // ---- 阶段 3：DocManager ----
                 ct.ThrowIfCancellationRequested();
                 PostToUI(() => { InitState = L.S("Splash.DocManager"); ProgressPercent = 42; });
-                int pendingDeletionFailures = PluginManagementService.ApplyPendingDeletions();
+                int pendingDeletionFailures = await PluginManagementService.ApplyPendingDeletionsAsync();
+                int pendingDataClearFailures = await PluginDataService.ApplyPendingAsync();
+                await PluginActivationService.PrepareStartupAsync();
+                DocManager.Inst.PluginFileFilter = PluginActivationService.ShouldLoadFile;
+                SingerPluginService.EnsureContractsLoaded();
                 DocManager.Inst.Initialize(mainThread, mainScheduler);
                 GlobalErrorSubscriber.Instance.Register();
                 Log.Information("DocManager初始化完成");
@@ -114,6 +116,8 @@ public class SplashScreenViewModel : NavigateViewModelBase, IDisposable
                 ct.ThrowIfCancellationRequested();
                 PostToUI(() => { InitState = L.S("Splash.Phonemizer"); ProgressPercent = 57; });
                 EnsureBuiltinLoaded();
+                SingerPluginService.Initialize();
+                await Task.Run(PluginInformationService.CacheRegistrations);
                 Log.Information("插件加载完成");
 
                 // ---- 阶段 5：ToolManager ----
@@ -126,25 +130,9 @@ public class SplashScreenViewModel : NavigateViewModelBase, IDisposable
                 ct.ThrowIfCancellationRequested();
                 PostToUI(() => { InitState = L.S("Splash.SingerManager"); ProgressPercent = 85; });
                 SingerManager.Inst.Initialize();
-                Stopwatch avatarStopwatch = Stopwatch.StartNew();
-                int singerCount = 0;
-                foreach (List<USinger> group in SingerManager.Inst.SingerGroups.Values)
-                {
-                    if (group == null)
-                    {
-                        continue;
-                    }
-                    foreach (USinger singer in group)
-                    {
-                        if (singer != null)
-                        {
-                            singer.EnsureAvatarLoaded();
-                            singerCount++;
-                        }
-                    }
-                }
-                avatarStopwatch.Stop();
-                Log.Information("Preload {SingerCount} singer avatars: {Elapsed}", singerCount, avatarStopwatch.Elapsed);
+                ExternalSingerPluginService.Initialize();
+                SingerDiscoveryService.Instance.Initialize();
+                await SingerDiscoveryService.Instance.RefreshAsync(ct, scanBuiltins: false);
                 Log.Information("SingerManager初始化完成");
 
                 // ---- 阶段 7：音频后端 ----
@@ -171,6 +159,8 @@ public class SplashScreenViewModel : NavigateViewModelBase, IDisposable
                     PluginLoadErrorReporter.Instance.ShowPendingErrors();
                     if (pendingDeletionFailures > 0)
                         ToastService.Enqueue(L.S("PluginManager.PendingDeletionFailed"));
+                    if (pendingDataClearFailures > 0)
+                        ToastService.Enqueue(L.S("PluginDetails.DataClearFailed"));
                 });
             }
             catch (OperationCanceledException)

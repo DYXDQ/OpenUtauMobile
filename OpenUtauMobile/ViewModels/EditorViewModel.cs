@@ -4,7 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Reactive;
 using System.Reactive.Disposables;
-using System.Reactive.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Threading;
@@ -13,6 +13,8 @@ using IconPacks.Avalonia.PhosphorIcons;
 using NAudio.Wave;
 using OpenUtau.Core;
 using OpenUtau.Core.Format;
+using OpenUtau.Core.Pipeline;
+using OpenUtau.Core.Render;
 using OpenUtau.Core.Ustx;
 using OpenUtau.Core.Util;
 using OpenUtauMobile.Controls;
@@ -21,6 +23,7 @@ using OpenUtauMobile.Helpers;
 using OpenUtauMobile.Services;
 using OpenUtauMobile.Services.Dialogs;
 using OpenUtauMobile.Services.Editor;
+using OpenUtauMobile.Services.Projects;
 using OpenUtauMobile.Services.Tracks;
 using OpenUtauMobile.Storage;
 using OpenUtauMobile.Themes.OpenUtauMobile.Runtime.Generation;
@@ -58,19 +61,34 @@ public readonly record struct PartResizeHandleHit(UPart Part, PartResizeEdge Edg
 public partial class EditorViewModel : NavigateViewModelBase, ICmdSubscriber, IDisposable, IEditorViewport
 {
     private readonly Services.NoteExtraction.NoteExtractionAction noteExtraction = new();
+    // 编辑器存活期间保留渲染状态，编曲画布离开可视树时仍接收通知。
+    private readonly Dictionary<UVoicePart, HashSet<RenderPhrase>> _renderedPhrases = [];
     // ── 内部状态 ────────────────────────────────────────────────────────
     private readonly Action<UVoicePart, int>? _onRequestEditLyric;
     private readonly Action<UVoicePart, UNote, int>? _onRequestEditPhoneme;
     private readonly ProjectOpenOptions _projectOpenOptions;
     private bool _loadStarted;
-    private bool _projectLoaded;
-    private PreparedProject? _preparedProject;
+    private UProject? _loadedProject;
+    private UProject? _preparedProject;
     private bool _disposed;
     private readonly TaskCompletionSource<bool> _projectLoadCompletion =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     [Reactive]
     public bool IsLoadingProject { get; private set; } = true;
+
+    /// <summary>手动保存期间限制工程交互，进度由主窗口的模态弹窗显示。</summary>
+    [Reactive]
+    public bool IsSavingProject { get; private set; }
+
+    /// <summary>资源准备及映射提交期间限制编辑，音素化运行期间仍可编辑。</summary>
+    [Reactive] public bool IsPreparingTrack { get; private set; }
+    public bool CanEditProject => !IsSavingProject && !IsPreparingTrack;
+
+    /// <summary>独立于渲染进度显示后台音素化，避免不同任务互相清空状态。</summary>
+    [Reactive] public bool IsPhonemizing { get; private set; }
+    [Reactive] public string PhonemizationMessage { get; private set; } = string.Empty;
+    public string DisplayProgressMessage => IsPhonemizing ? PhonemizationMessage : ProgressMessage;
 
     #region 响应式命令
 
@@ -251,15 +269,15 @@ public partial class EditorViewModel : NavigateViewModelBase, ICmdSubscriber, ID
     private readonly CompositeDisposable _disposables = [];
 
     public event Action? RequestInvalidateVisual; // 请求视图重绘事件，供 PianoRollViewModel 调用，通知 PartsCanvas 刷新显示
+    internal event Action? PhraseProgressChanged;
 
-    public EditorViewModel(MainViewModel navigator, ProjectOpenOptions? projectOpenOptions = null)
-        : this(navigator, projectOpenOptions, null)
-    {
-    }
+    /// <summary>查询当前分片中已完成渲染的乐句。</summary>
+    internal bool IsPhraseRendered(UVoicePart part, RenderPhrase phrase) =>
+        _renderedPhrases.TryGetValue(part, out HashSet<RenderPhrase>? phrases) && phrases.Contains(phrase);
 
-    internal EditorViewModel(MainViewModel navigator, ProjectOpenOptions? projectOpenOptions, PreparedProject? preparedProject) : base(navigator)
+    internal EditorViewModel(MainViewModel navigator, ProjectOpenOptions projectOpenOptions, UProject preparedProject) : base(navigator)
     {
-        _projectOpenOptions = projectOpenOptions ?? new ProjectOpenOptions();
+        _projectOpenOptions = projectOpenOptions;
         _preparedProject = preparedProject;
         DocManager.Inst.AddSubscriber(this); // 订阅事件
         // 命令初始化
@@ -268,6 +286,20 @@ public partial class EditorViewModel : NavigateViewModelBase, ICmdSubscriber, ID
         UndoCommand = ReactiveCommand.Create(Undo);
         RedoCommand = ReactiveCommand.Create(Redo);
         SaveCommand = ReactiveCommand.Create(Save);
+        TrackPreparationService.Inst.WhenAnyValue(service => service.IsBusy)
+            .Subscribe(busy => IsPreparingTrack = busy).DisposeWith(_disposables);
+        this.WhenAnyValue(vm => vm.IsSavingProject, vm => vm.IsPreparingTrack)
+            .Subscribe(_ => this.RaisePropertyChanged(nameof(CanEditProject))).DisposeWith(_disposables);
+        this.WhenAnyValue(vm => vm.IsPhonemizing, vm => vm.PhonemizationMessage, vm => vm.ProgressMessage)
+            .Subscribe(_ => this.RaisePropertyChanged(nameof(DisplayProgressMessage))).DisposeWith(_disposables);
+        new PhonemizationStatus(() => OwnsSaveDocument() ? DocManager.Inst.Project : null,
+            (pending, total, elapsed) =>
+            {
+                IsPhonemizing = pending > 0;
+                PhonemizationMessage = pending > 0
+                    ? string.Format(L.S("Editor.Phonemizing"), pending, total, (int)elapsed.TotalSeconds)
+                    : string.Empty;
+            }).DisposeWith(_disposables);
         InitializeEditorChrome();
         // 播放/暂停命令
         PlayPauseCommand = ReactiveCommand.Create(() =>
@@ -444,7 +476,7 @@ public partial class EditorViewModel : NavigateViewModelBase, ICmdSubscriber, ID
             {
                 Interval = TimeSpan.FromSeconds(Math.Max(Preferences.Default.AutoSaveInterval, 30))
             };
-            _autoSaveTimer.Tick += (_, _) => AutoSaveProject();
+            _autoSaveTimer.Tick += (_, _) => _ = AutoSaveProjectAsync();
         }
 
         // TrackHeight 变更时，MaxTrackOffset 依赖它，置脏并重新校验。目前设计下轨道高度不变，但预留了修改接口，保持逻辑完整性。
@@ -458,11 +490,16 @@ public partial class EditorViewModel : NavigateViewModelBase, ICmdSubscriber, ID
 
         // 编辑模式改变时重建
         this.WhenAnyValue(x => x.TrackEditMode)
-            .Subscribe(_ => RebuildTrackContextActions())
+            .Subscribe(_ =>
+            {
+                IsPartToolbarExpanded = false;
+                RebuildTrackContextActions();
+            })
             .DisposeWith(_disposables);
         SelectedParts.ObserveCollectionChanges()
             .Subscribe(_ =>
             {
+                IsPartToolbarExpanded = false;
                 UPart? part = SelectedParts.Count == 1 || ServiceHub.UseDesktopFileWorkflows
                     ? SelectedParts.LastOrDefault()
                     : null;
@@ -482,78 +519,62 @@ public partial class EditorViewModel : NavigateViewModelBase, ICmdSubscriber, ID
     {
         if (_loadStarted || _disposed) return;
         _loadStarted = true;
-        _ = LoadProjectAsync(_projectOpenOptions);
+        LoadProject(_projectOpenOptions);
     }
 
     internal Task<bool> ProjectLoadCompletion => _projectLoadCompletion.Task;
 
-    internal sealed record PreparedProject(UProject Project, bool RepairedPhonemizers);
-
-    internal static async Task<PreparedProject> PrepareProjectAsync(ProjectOpenOptions openOptions)
+    internal static async Task<UProject> PrepareProjectAsync(ProjectOpenOptions openOptions, CancellationToken cancellation)
     {
-        UProject? project = await Task.Run(() => string.IsNullOrEmpty(openOptions.Path)
-            ? Ustx.Create()
-            : Formats.ReadProject([openOptions.Path]));
-        if (project == null)
-            throw new InvalidDataException($"Project reader returned no project: {openOptions.Path}");
-
-        switch (openOptions.Kind)
+        UProject project = await Task.Run(() =>
         {
-            case ProjectOpenKind.Template:
-            case ProjectOpenKind.ExternalCopy:
-            case ProjectOpenKind.Recovery:
-                project.FilePath = string.Empty;
-                project.Saved = false;
-                break;
-        }
-        bool repairedPhonemizers = NotePhonemizerResolver.Normalize(project);
-        return new PreparedProject(project, repairedPhonemizers);
+            UProject loaded = (string.IsNullOrEmpty(openOptions.Path)
+                ? Ustx.Create()
+                : Formats.ReadProject([openOptions.Path]))
+                ?? throw new InvalidDataException($"Project reader returned no project: {openOptions.Path}");
+            cancellation.ThrowIfCancellationRequested();
+            switch (openOptions.Kind)
+            {
+                case ProjectOpenKind.Template:
+                case ProjectOpenKind.ExternalCopy:
+                case ProjectOpenKind.Recovery:
+                    loaded.FilePath = string.Empty;
+                    loaded.Saved = false;
+                    break;
+            }
+            NotePhonemizerResolver.Normalize(loaded);
+            return loaded;
+        }, cancellation);
+        cancellation.ThrowIfCancellationRequested();
+        ExternalSingerPluginService.NormalizeProject(project);
+        return project;
     }
 
-    private static void AutoSaveProject()
+    private async Task AutoSaveProjectAsync()
     {
-        UProject project = DocManager.Inst.Project;
-        string originalProjectPath = project.FilePath;
-        if (!string.IsNullOrEmpty(originalProjectPath))
-        {
-            DocManager.Inst.AutoSave();
-            return;
-        }
-
-        // 未命名工程需要一个临时序列化基准目录，波形分片才能生成相对路径。
-        Directory.CreateDirectory(PathManager.Inst.BackupsPath);
-        project.FilePath = Path.Combine(PathManager.Inst.BackupsPath, "Untitled.ustx");
-        try
-        {
-            DocManager.Inst.AutoSave();
-        }
-        finally
-        {
-            project.FilePath = originalProjectPath;
-        }
+        if (OwnsSaveDocument() && !IsSavingProject)
+            await ProjectSaveCoordinator.Inst.AutoSaveAsync(_loadedProject!);
     }
 
     /// <summary>
-    /// 异步加载项目，避免阻塞UI线程
+    /// 在 UI 线程提交已读取的工程并开启编辑会话。
     /// </summary>
     /// <param name="openOptions"></param>
-    private async Task LoadProjectAsync(ProjectOpenOptions openOptions)
+    private void LoadProject(ProjectOpenOptions openOptions)
     {
-        ProgressValue = 50;
         ProgressMessage = L.S("Editor.LoadingProject");
         bool loadSucceeded = false;
         try
         {
-            // 后台只读取，回到 UI 线程并确认页面仍有效后才提交工程。
-            PreparedProject prepared = _preparedProject ?? await PrepareProjectAsync(openOptions);
+            UProject project = _preparedProject!;
             _preparedProject = null;
             if (_disposed || Navigator.CurrentViewModel != this) return;
-            UProject project = prepared.Project;
             DocManager.Inst.ExecuteCmd(new LoadProjectNotification(project));
-            if (prepared.RepairedPhonemizers) DocManager.Inst.ExecuteCmd(new ValidateProjectNotification());
+            // 读取时提交的音素化结果可能在工程切换前返回。切换后重新提交请求。
+            DocManager.Inst.ExecuteCmd(new ValidateProjectNotification());
             DocManager.Inst.Recovered = false;
             DocManager.Inst.ExecuteCmd(new SeekPlayPosTickNotification(0));
-            _projectLoaded = true;
+            _loadedProject = project;
             loadSucceeded = true;
             PlaybackTimer.Start();
             _autoSaveTimer?.Start();
@@ -570,17 +591,6 @@ public partial class EditorViewModel : NavigateViewModelBase, ICmdSubscriber, ID
         }
         finally
         {
-            if (openOptions.DeleteSourceAfterRead && !string.IsNullOrEmpty(openOptions.Path))
-            {
-                try
-                {
-                    File.Delete(openOptions.Path);
-                }
-                catch (Exception exception)
-                {
-                    Log.Warning(exception, "Failed to delete external project cache {Path}", openOptions.Path);
-                }
-            }
             IsLoadingProject = false;
             ProgressValue = 0;
             ProgressMessage = string.Empty;
@@ -592,6 +602,15 @@ public partial class EditorViewModel : NavigateViewModelBase, ICmdSubscriber, ID
 
     public void OnNext(UCommand cmd, bool isUndo)
     {
+        switch (cmd)
+        {
+            case PhraseRenderStateNotification state:
+                UpdatePhraseRenderState(state);
+                return;
+            case RebuildPhraseBlocksNotification rebuild:
+                RebuildPhraseProgress(rebuild.Part);
+                return;
+        }
         if (cmd is not SetPlayPosTickNotification and not SeekPlayPosTickNotification and not ProgressBarNotification)
             RunOnUiThread(RefreshHistoryState);
         // TODO: 一定要发到UI线程吗？:不需要！docman已经做了
@@ -654,22 +673,38 @@ public partial class EditorViewModel : NavigateViewModelBase, ICmdSubscriber, ID
                 });
                 break;
             case LoadProjectNotification loadProjectNotification:
+                _renderedPhrases.Clear();
                 // 添加最近打开的项目
                 Preferences.AddRecentFileIfEnabled(loadProjectNotification.project.FilePath);
                 RunOnUiThread(() =>
                 {
                     ProjectPath = loadProjectNotification.project.FilePath;
                     RefreshProjectInfo();
-                    InvalidateMaxOffsets();
-                    PianoRollViewModel.InvalidateMaxOffsets();
-                    ApplyViewportLimits();
                     RequestInvalidateVisual?.Invoke();
                 });
                 break;
-            case TrackCommand:
-                InvalidateMaxOffsets();
+            case TrackChangeSingerCommand singer:
+                ResetTrackPhraseProgress(singer.track);
                 break;
-            case PartCommand:
+            case TrackChangeRenderSettingCommand renderer:
+                ResetTrackPhraseProgress(renderer.track);
+                break;
+            case RemoveTrackCommand removeTrack when !isUndo:
+                foreach (UVoicePart removed in removeTrack.removedParts.OfType<UVoicePart>())
+                    _renderedPhrases.Remove(removed);
+                RunOnUiThread(() =>
+                {
+                    if (SelectedParts.Any(removeTrack.removedParts.Contains))
+                    {
+                        ReplaceSelectedParts([.. SelectedParts.Where(part => !removeTrack.removedParts.Contains(part))]);
+                    }
+                });
+                break;
+            case PartCommand partCommand:
+                UPart previousPart = partCommand is ReplacePartCommand replace && isUndo ? replace.newPart : partCommand.part;
+                if (previousPart is UVoicePart voicePart && (partCommand is MovePartCommand or ReplacePartCommand ||
+                    (isUndo ? partCommand is AddPartCommand : partCommand is RemovePartCommand)))
+                    _renderedPhrases.Remove(voicePart);
                 RunOnUiThread(() =>
                 {
                     UPart[] remainingSelection = SelectedParts
@@ -682,10 +717,6 @@ public partial class EditorViewModel : NavigateViewModelBase, ICmdSubscriber, ID
                     {
                         ReplaceSelectedParts(remainingSelection);
                     }
-                    InvalidateMaxOffsets();
-                    ApplyViewportLimits();
-                    // 更新钢琴卷帘视口限制
-                    PianoRollViewModel.InvalidateMaxOffsets();
                     RequestInvalidateVisual?.Invoke();
                 });
                 break;
@@ -700,11 +731,61 @@ public partial class EditorViewModel : NavigateViewModelBase, ICmdSubscriber, ID
                 RequestInvalidateVisual?.Invoke();
                 break;
             case SaveProjectNotification saveProjectNotification:
-                if (!OperatingSystem.IsBrowser()) ToastService.Enqueue(L.S("Editor.Saved"));
                 ProjectPath = DocManager.Inst.Project.FilePath;
-                Preferences.AddRecentFileIfEnabled(saveProjectNotification.Path);
+                this.RaisePropertyChanged(nameof(Saved));
                 break;
         }
+
+        // 文档命令执行后读取实际边界，涵盖音符命令隐式延长分片及撤销、重做。
+        // 校验可能延后到下一帧或命令组结束，相关通知到达时再同步最终结果。
+        if (cmd is not UNotification ||
+            cmd is LoadProjectNotification or ValidateProjectNotification or PreRenderNotification or
+                SingersRefreshedNotification or OtoChangedNotification)
+        {
+            RefreshDocumentViewportLimits();
+        }
+    }
+
+    /// <summary>分句重建后，按上游规则沿用哈希一致的已渲染状态。</summary>
+    private void RebuildPhraseProgress(UVoicePart part)
+    {
+        if (_renderedPhrases.TryGetValue(part, out HashSet<RenderPhrase>? previous) && previous.Count > 0)
+        {
+            HashSet<ulong> hashes = [.. previous.Select(phrase => phrase.hash)];
+            _renderedPhrases[part] = [.. part.renderPhrases.Where(phrase => hashes.Contains(phrase.hash))];
+        }
+        PhraseProgressChanged?.Invoke();
+    }
+
+    /// <summary>忽略过期乐句的完成通知，按当前分句更新显示状态。</summary>
+    private void UpdatePhraseRenderState(PhraseRenderStateNotification state)
+    {
+        if (!DocManager.Inst.Project.parts.Contains(state.Part)) return;
+        if (!_renderedPhrases.TryGetValue(state.Part, out HashSet<RenderPhrase>? rendered))
+        {
+            if (!state.Rendered) return;
+            _renderedPhrases[state.Part] = rendered = [];
+        }
+        bool changed = false;
+        foreach (RenderPhrase phrase in state.Part.renderPhrases)
+        {
+            bool matches = state.Phrase is { } exact ? ReferenceEquals(phrase, exact)
+                : phrase.position < state.EndTick && phrase.end > state.StartTick;
+            if (!matches) continue;
+            changed |= state.Rendered ? rendered.Add(phrase) : rendered.Remove(phrase);
+            if (state.Phrase != null) break;
+        }
+        if (changed) PhraseProgressChanged?.Invoke();
+    }
+
+    /// <summary>切换轨道的渲染输入后，清除该轨道各分片的旧渲染状态。</summary>
+    private void ResetTrackPhraseProgress(UTrack track)
+    {
+        foreach (UVoicePart part in DocManager.Inst.Project.parts.OfType<UVoicePart>())
+        {
+            if (part.trackNo == track.TrackNo) _renderedPhrases.Remove(part);
+        }
+        PhraseProgressChanged?.Invoke();
     }
 
     private static void RunOnUiThread(Action action)
@@ -789,7 +870,10 @@ public partial class EditorViewModel : NavigateViewModelBase, ICmdSubscriber, ID
 
     private async Task ShowMorePopupAsync()
     {
-        EditorMoreViewModel vm = new();
+        EditorMoreViewModel vm = new()
+        {
+            CanBatchEdit = PianoRollViewModel.EditingVoicePart != null
+        };
         EditorMoreAction action = await Dispatcher.UIThread.InvokeAsync(() =>
             PopupService.Show<EditorMoreAction>(new EditorMorePopup(), vm));
 
@@ -800,6 +884,9 @@ public partial class EditorViewModel : NavigateViewModelBase, ICmdSubscriber, ID
     {
         switch (action)
         {
+            case EditorMoreAction.BatchEdit:
+                await PianoRollViewModel.ShowBatchEditPopupAsync();
+                break;
             case EditorMoreAction.ExpressionGraphs:
                 if (_disposed || IsLoadingProject || Navigator.CurrentViewModel != this) break;
                 UProject graphProject = DocManager.Inst.Project;
@@ -826,6 +913,9 @@ public partial class EditorViewModel : NavigateViewModelBase, ICmdSubscriber, ID
             case EditorMoreAction.SaveAsTemplate:
                 await SaveAsTemplateAsync();
                 break;
+            case EditorMoreAction.Save:
+                _ = Save();
+                break;
             case EditorMoreAction.SaveAs:
                 _ = SaveFromInputAsync(true);
                 break;
@@ -834,24 +924,17 @@ public partial class EditorViewModel : NavigateViewModelBase, ICmdSubscriber, ID
 
     private async Task SaveAsTemplateAsync()
     {
-        UProject project = DocManager.Inst.Project;
-        string? file = await TextInputPopupService.ShowAsync(
-            L.S("EditorMore.SaveAsTemplate"), string.Empty,
-            L.S("ProjectTemplates.Name"), "default");
-        if (string.IsNullOrEmpty(file) || _disposed || DocManager.Inst.Project != project ||
-            (ServiceHub.UseDesktopFileWorkflows ? Navigator.ActiveEditor != this : Navigator.CurrentViewModel != this)) return;
-        try
+        await RunManualSaveAsync(async () =>
         {
-            file = Path.GetFileNameWithoutExtension(file);
-            file = Path.Combine(PathManager.Inst.TemplatesPath, $"{file}.ustx");
-            Directory.CreateDirectory(PathManager.Inst.TemplatesPath);
-            Ustx.Save(file, project.CloneAsTemplate());
-            await ServiceHub.FlushFileSystemAsync();
-        }
-        catch (Exception exception)
-        {
-            ErrorDialogService.Show(new ErrorDialogViewModel(new ErrorMessageNotification(exception)));
-        }
+            if (!OwnsSaveDocument()) return false;
+            string? name = await TextInputPopupService.ShowAsync(
+                L.S("EditorMore.SaveAsTemplate"), string.Empty,
+                L.S("ProjectTemplates.Name"), "default");
+            if (string.IsNullOrWhiteSpace(name) || !OwnsSaveDocument()) return false;
+            name = Path.GetFileNameWithoutExtension(name);
+            if (string.IsNullOrWhiteSpace(name)) return false;
+            return await SaveWithProgressAsync(Path.Combine(PathManager.Inst.TemplatesPath, $"{name}.ustx"), template: true);
+        });
     }
 
     private static async Task ImportAudio()
@@ -913,6 +996,7 @@ public partial class EditorViewModel : NavigateViewModelBase, ICmdSubscriber, ID
             {
                 // 当前工程的修改与命令通知保持在 UI 线程。
                 Formats.ImportTracks(project, loadedProjects, viewModel.UseSourceTiming);
+                DocManager.Inst.MarkReloadedProjectDirty();
                 return Task.CompletedTask;
             });
             // 加载弹窗完全关闭后，按桌面顺序检查所有轨道的音色与导入人声模式。
@@ -996,6 +1080,16 @@ public partial class EditorViewModel : NavigateViewModelBase, ICmdSubscriber, ID
     /// 应在 Parts/Tracks 内容变化、TickWidth/TrackHeight/画布尺寸变化时调用。
     /// </summary>
     private void InvalidateMaxOffsets() => _maxOffsetsDirty = true;
+
+    /// <summary>从权威文档同步内容边界，再统一刷新编曲区与钢琴卷帘的视口限制。</summary>
+    private void RefreshDocumentViewportLimits()
+    {
+        InvalidateMaxOffsets();
+        ApplyViewportLimits();
+        PianoRollViewModel.InvalidateMaxOffsets();
+        PianoRollViewModel.ApplyViewportLimits();
+        RequestInvalidateVisual?.Invoke();
+    }
 
     /// <summary>
     /// 若缓存有效直接返回（O(1)），否则遍历 Parts 重算并缓存（O(Parts.Count)）。
@@ -1175,9 +1269,9 @@ public partial class EditorViewModel : NavigateViewModelBase, ICmdSubscriber, ID
     #region 命中测试
 
     /// <summary>
-    /// 命中已选中分片的顶部移动手柄，包含窄分片向右扩展的完整触摸区域。
+    /// 命中可用于拖动的已选中分片标签，优先匹配绘制在上层的标签。
     /// </summary>
-    public UPart? HitTestMoveHandle(Point canvasPoint)
+    public UPart? HitTestMoveLabel(Point canvasPoint)
     {
         if (canvasPoint.X < 0 || canvasPoint.X >= TrackAreaWidth ||
             canvasPoint.Y < 0 || canvasPoint.Y >= TrackAreaHeight) return null;
@@ -1187,8 +1281,10 @@ public partial class EditorViewModel : NavigateViewModelBase, ICmdSubscriber, ID
             UPart part = parts[i];
             if (!SelectedParts.Contains(part)) continue;
             PartLayout layout = PartLayout.Calculate(TickToCanvasX(part.position), TrackNoToCanvasY(part.trackNo),
-                part.Duration * TickWidth, TrackHeight, true, TrackAreaWidth);
-            if (layout.MoveHit.Width > 0 && layout.MoveHit.Contains(canvasPoint)) return part;
+                part.Duration * TickWidth, TrackHeight, true);
+            if (!layout.Frame.Contains(canvasPoint)) continue;
+            Rect tab = layout.GetLabelTab(TrackAreaWidth, PartLayout.GetSelectedLabelText(part.DisplayName));
+            if (tab.Width > 0 && layout.GetLabelMoveHit(tab).Contains(canvasPoint)) return part;
         }
         return null;
     }
@@ -1271,7 +1367,7 @@ public partial class EditorViewModel : NavigateViewModelBase, ICmdSubscriber, ID
     public void OnGestureTap(Point point)
     {
         InterruptPanMotionIfRunning();
-        UPart? hitTestPart = HitTestMoveHandle(point) ?? HitTestPart(point);
+        UPart? hitTestPart = HitTestMoveLabel(point) ?? HitTestPart(point);
         switch (TrackEditMode)
         {
             case TrackEditMode.Normal:
@@ -1282,8 +1378,15 @@ public partial class EditorViewModel : NavigateViewModelBase, ICmdSubscriber, ID
                     DocManager.Inst.ExecuteCmd(new SeekPlayPosTickNotification(tick));
                 }
 
-                // 单选
-                ReplaceSelectedParts(hitTestPart != null ? [hitTestPart] : []);
+                // 首次选中只进入编辑；再次点击同一分片才切换选区工具栏。
+                if (hitTestPart != null && SelectedParts is [UPart selected] && ReferenceEquals(selected, hitTestPart))
+                {
+                    TogglePartToolbar();
+                }
+                else
+                {
+                    ReplaceSelectedParts(hitTestPart != null ? [hitTestPart] : []);
+                }
 
                 break;
             case TrackEditMode.MultiSelect:
@@ -1309,13 +1412,14 @@ public partial class EditorViewModel : NavigateViewModelBase, ICmdSubscriber, ID
     public void OnGestureDoubleTap(Point point)
     {
         InterruptPanMotionIfRunning();
-        UPart? hit = HitTestMoveHandle(point) ?? HitTestPart(point);
+        UPart? hit = HitTestMoveLabel(point) ?? HitTestPart(point);
         switch (TrackEditMode)
         {
             case TrackEditMode.Normal:
-                // 双击分片：进入编辑
+                // 双击的第二次点击同样参与显隐切换，快速连续点击不丢失一次切换。
                 if (hit != null)
                 {
+                    OnGestureTap(point);
                 }
                 // 双击空白：退出编辑，清空选择，创建新分片
                 else
@@ -1359,8 +1463,8 @@ public partial class EditorViewModel : NavigateViewModelBase, ICmdSubscriber, ID
         }
 
         _inputState = TrackInputState.Idle;
-        // 顶部移动区域优先，避免窄分片的时长调整命中区吞掉移动手柄。
-        UPart? moveHit = HitTestMoveHandle(point);
+        // 标签优先，避免宽出的触摸调整区吞掉标签的拖动手势。
+        UPart? moveHit = HitTestMoveLabel(point);
         PartResizeHandleHit? resizeHit = moveHit == null && SelectedParts.Count > 0 ? HitTestResizeHandle(point) : null;
         if (resizeHit.HasValue)
         {
@@ -1376,9 +1480,7 @@ public partial class EditorViewModel : NavigateViewModelBase, ICmdSubscriber, ID
             return;
         }
 
-        // 重叠区域优先命中已选中的分片，避免未选中的分片阻挡拖动。
-        UPart? hit = HitTestPart(point, SelectedParts) ?? HitTestPart(point);
-        // 只有从顶部手柄开始的手势才能移动分片。
+        // 从标签开始拖动选中的分片。
         if (moveHit != null)
         {
             _inputState = TrackInputState.MovingParts;
@@ -1395,15 +1497,8 @@ public partial class EditorViewModel : NavigateViewModelBase, ICmdSubscriber, ID
         }
         else
         {
-            switch (TrackEditMode)
-            {
-                case TrackEditMode.Normal:
-                    _inputState = TrackInputState.Panning; // 进入平移状态
-                    break;
-                case TrackEditMode.MultiSelect when hit == null:
-                    // TODO: 在多选模式下空白处拖拽进入框选状态
-                    break;
-            }
+            // 两种模式均允许在分片主体和空白区域平移，保留手柄的移动与缩放优先级。
+            _inputState = TrackInputState.Panning;
         }
     }
 
@@ -1550,7 +1645,6 @@ public partial class EditorViewModel : NavigateViewModelBase, ICmdSubscriber, ID
     /// <param name="timestamp"></param>
     public void OnGestureDragEnd(Point point, ulong timestamp)
     {
-        bool completedResize = _inputState == TrackInputState.ResizingParts;
         if (_inputState == TrackInputState.MovingParts || _inputState == TrackInputState.ResizingParts)
         {
             DocManager.Inst.EndUndoGroup();
@@ -1566,14 +1660,6 @@ public partial class EditorViewModel : NavigateViewModelBase, ICmdSubscriber, ID
         _resizingReferencePartIndex = 0;
         _resizingEdge = PartResizeEdge.End;
         _resizingPointerTickOffset = 0;
-
-        if (completedResize)
-        {
-            InvalidateMaxOffsets();
-            ApplyViewportLimits();
-            PianoRollViewModel.InvalidateMaxOffsets();
-            RequestInvalidateVisual?.Invoke();
-        }
     }
 
     /// <summary>
@@ -1589,12 +1675,15 @@ public partial class EditorViewModel : NavigateViewModelBase, ICmdSubscriber, ID
         InterruptPanMotionIfRunning();
 
         double centerTick = CanvasXToTick(center.X);
-        TickWidth *= scaleX;
+        ApplyHorizontalZoom(scaleX);
         TickOffset = centerTick - center.X / TickWidth;
         TickOffset -= panDelta.X / TickWidth;
         InvalidateMaxOffsets(); // 更新视口限制缓存
         ApplyViewportLimits(); // 施加视口限制
     }
+
+    /// <summary>捏合结束后按最终横向缩放比例刷新波形缓存。</summary>
+    public void OnGesturePinchEnd() => IsHorizontalZooming = false;
 
     /// <summary>
     /// 双指点击
@@ -1667,38 +1756,28 @@ public partial class EditorViewModel : NavigateViewModelBase, ICmdSubscriber, ID
     /// <summary>
     /// 实际执行保存
     /// </summary>
-    /// <param name="fileName">置空表示保存到原位</param>
-    private static void SaveAs(string fileName)
-    {
-        DocManager.Inst.ExecuteCmd(new SaveProjectNotification(fileName));
-    }
-    /// <summary>
-    /// 判断直接保存还是另存为
-    /// </summary>
     private Task<bool> Save() => SaveFromInputAsync(false);
 
     private async Task<bool> SaveCore()
     {
+        if (!OwnsSaveDocument()) return false;
         if (ServiceHub.UseDesktopFileWorkflows ? string.IsNullOrEmpty(DocManager.Inst.Project.FilePath) : !Saved) return await RequestSaveAs();
-        SaveAs(string.Empty);
-        return true;
+        return await SaveWithProgressAsync(DocManager.Inst.Project.FilePath, template: false);
     }
     /// <summary>
     /// 打开弹窗获取保存filename
     /// </summary>
     /// <returns>是否成功保存</returns>
-    private static async Task<bool> RequestSaveAs()
+    private async Task<bool> RequestSaveAs()
     {
+        if (!OwnsSaveDocument()) return false;
         if (ServiceHub.UseDesktopFileWorkflows || FilePickerWorkspace.IsSandboxed)
         {
             string destination = await FilePicker.SaveFileAsync(L.S("FilePicker.SaveProjectAs"), "ustx",
                 string.IsNullOrEmpty(DocManager.Inst.Project.FilePath) ? L.S("FilePicker.DefaultProjectName") : Path.GetFileNameWithoutExtension(DocManager.Inst.Project.FilePath),
                 Preferences.Default.LastSaveProjectDirectory);
-            if (string.IsNullOrEmpty(destination)) return false;
-            SaveAs(destination);
-            Preferences.Default.LastSaveProjectDirectory = Path.GetDirectoryName(destination) ?? string.Empty;
-            Preferences.Save();
-            return true;
+            if (string.IsNullOrEmpty(destination) || !OwnsSaveDocument()) return false;
+            return await SaveWithProgressAsync(destination, template: false);
         }
         FilePickerPopup view = new();
         // TODO: 使用统一文件入口
@@ -1708,14 +1787,11 @@ public partial class EditorViewModel : NavigateViewModelBase, ICmdSubscriber, ID
             Preferences.Default.LastSaveProjectDirectory,
             L.S("FilePicker.DefaultProjectName"));
         string? fileName = await PopupService.Show<string>(view, vm);
-        if (string.IsNullOrEmpty(fileName))
+        if (string.IsNullOrEmpty(fileName) || !OwnsSaveDocument())
         {
             return false;
         }
-        SaveAs(fileName);
-        Preferences.Default.LastSaveProjectDirectory = Path.GetDirectoryName(fileName) ?? Preferences.Default.LastSaveProjectDirectory;
-        Preferences.Save();
-        return true;
+        return await SaveWithProgressAsync(fileName, template: false);
     }
 
     private static async Task<byte> ShowExitEditorConfirmPopupAsync()
@@ -1762,8 +1838,8 @@ public partial class EditorViewModel : NavigateViewModelBase, ICmdSubscriber, ID
                 case ExportAudioMode.Mixdown:
                     await PlaybackManager.Inst.RenderMixdown(DocManager.Inst.Project, request.ExportPath);
                     await ServiceHub.FlushFileSystemAsync();
-                    success = File.Exists(request.ExportPath) &&
-                              File.GetLastWriteTimeUtc(request.ExportPath) >= startedAt.AddSeconds(-1);
+                    success = await Task.Run(() => File.Exists(request.ExportPath) &&
+                              File.GetLastWriteTimeUtc(request.ExportPath) >= startedAt.AddSeconds(-1));
                     ToastService.Enqueue(L.S(success
                         ? "ExportAudioPopup.Toast.Success.Mixdown"
                         : "ExportAudioPopup.Toast.Failed"));
@@ -1774,10 +1850,10 @@ public partial class EditorViewModel : NavigateViewModelBase, ICmdSubscriber, ID
                     await ServiceHub.FlushFileSystemAsync();
                     string? trackDir = Path.GetDirectoryName(request.ExportPath);
                     string trackBase = Path.GetFileNameWithoutExtension(request.ExportPath);
-                    success = !string.IsNullOrWhiteSpace(trackDir) &&
+                    success = await Task.Run(() => !string.IsNullOrWhiteSpace(trackDir) &&
                               Directory.Exists(trackDir) &&
-                              Directory.GetFiles(trackDir, $"{trackBase}_*.wav")
-                                  .Any(file => File.GetLastWriteTimeUtc(file) >= startedAt.AddSeconds(-1));
+                              Directory.EnumerateFiles(trackDir, $"{trackBase}_*.wav")
+                                  .Any(file => File.GetLastWriteTimeUtc(file) >= startedAt.AddSeconds(-1)));
                     ToastService.Enqueue(L.S(success
                         ? "ExportAudioPopup.Toast.Success.Tracks"
                         : "ExportAudioPopup.Toast.Failed"));
@@ -1814,149 +1890,16 @@ public partial class EditorViewModel : NavigateViewModelBase, ICmdSubscriber, ID
     /// </summary>
     private void RebuildTrackContextActions()
     {
-        List<ContextActionItem> items = [];
-        bool hasSelection = SelectedParts.Count > 0;
-
-        switch (TrackEditMode)
-        {
-            case TrackEditMode.Normal:
-                if (hasSelection)
-                {
-                    items.Add(new ContextActionItem
-                    {
-                        Icon = PackIconPhosphorIconsKind.Trash,
-                        Tip = L.S("Common.Delete"),
-                        IsDanger = true,
-                        Command = ReactiveCommand.Create(DeleteSelectedParts)
-                    });
-                    if (SelectedParts.Count == 1)
-                    {
-                        items.Add(new ContextActionItem
-                        {
-                            Icon = PackIconPhosphorIconsKind.Textbox,
-                            Tip = L.S("Editor.Action.Rename"),
-                            Command = ReactiveCommand.CreateFromTask(RenameSelectedPart)
-                        });
-                    }
-                    items.Add(new ContextActionItem
-                    {
-                        Icon = PackIconPhosphorIconsKind.Copy,
-                        Tip = L.S("Common.Copy"),
-                        Command = ReactiveCommand.Create(CopySelectedParts)
-                    });
-                    items.Add(new ContextActionItem
-                    {
-                        Icon = PackIconPhosphorIconsKind.Scissors,
-                        Tip = L.S("Common.Cut"),
-                        Command = ReactiveCommand.Create(CutSelectedParts)
-                    });
-                }
-
-                items.Add(new ContextActionItem
-                {
-                    Icon = PackIconPhosphorIconsKind.Clipboard,
-                    Tip = L.S("Common.Paste"),
-                    Command = ReactiveCommand.Create(PasteParts)
-                });
-                if (SelectedParts.Any(part => part is UVoicePart))
-                {
-                    items.Add(new ContextActionItem
-                    {
-                        Icon = PackIconPhosphorIconsKind.SplitHorizontal,
-                        Tip = L.S("Editor.Action.Split"),
-                        Command = ReactiveCommand.CreateFromTask(SplitSelectedParts)
-                    });
-                }
-                if (CanMergeSelectedParts)
-                {
-                    items.Add(new ContextActionItem
-                    {
-                        Icon = PackIconPhosphorIconsKind.Unite,
-                        Tip = L.S("Editor.Action.Merge"),
-                        Command = ReactiveCommand.Create(MergeSelectedParts)
-                    });
-                }
-                break;
-
-            case TrackEditMode.MultiSelect:
-                if (hasSelection)
-                {
-                    items.Add(new ContextActionItem
-                    {
-                        Icon = PackIconPhosphorIconsKind.Copy,
-                        Tip = L.S("Common.Copy"),
-                        Command = ReactiveCommand.Create(CopySelectedParts)
-                    });
-                    items.Add(new ContextActionItem
-                    {
-                        Icon = PackIconPhosphorIconsKind.Scissors,
-                        Tip = L.S("Common.Cut"),
-                        Command = ReactiveCommand.Create(CutSelectedParts)
-                    });
-                }
-
-                items.Add(new ContextActionItem
-                {
-                    Icon = PackIconPhosphorIconsKind.Clipboard,
-                    Tip = L.S("Common.Paste"),
-                    Command = ReactiveCommand.Create(PasteParts)
-                });
-                if (hasSelection)
-                {
-                    if (SelectedParts.Any(part => part is UVoicePart))
-                    {
-                        items.Add(new ContextActionItem
-                        {
-                            Icon = PackIconPhosphorIconsKind.SplitHorizontal,
-                            Tip = L.S("Editor.Action.Split"),
-                            Command = ReactiveCommand.CreateFromTask(SplitSelectedParts)
-                        });
-                    }
-                    if (CanMergeSelectedParts) items.Add(new ContextActionItem
-                    {
-                        Icon = PackIconPhosphorIconsKind.Unite,
-                        Tip = L.S("Editor.Action.Merge"),
-                        Command = ReactiveCommand.Create(MergeSelectedParts)
-                    });
-                    items.Add(new ContextActionItem
-                    {
-                        Icon = PackIconPhosphorIconsKind.Trash,
-                        Tip = L.S("Common.Delete"),
-                        IsDanger = true,
-                        Command = ReactiveCommand.Create(DeleteSelectedParts)
-                    });
-                }
-
-                items.Add(new ContextActionItem
-                {
-                    Icon = PackIconPhosphorIconsKind.SelectionAll,
-                    Tip = L.S("Common.SelectAll"),
-                    Command = ReactiveCommand.Create(SelectAllParts)
-                });
-                break;
-        }
-
-        if (SelectedParts is [UWavePart])
-        {
-            items.Add(new ContextActionItem
+        RebuildPartToolbarActions();
+        TrackContextActions = DocManager.Inst.PartsClipboard is { Count: > 0 }
+            ? [new ContextActionItem
             {
-                Id = "replace-audio",
-                Icon = PackIconPhosphorIconsKind.ArrowsClockwise,
-                Tip = L.S("Editor.Action.ReplaceAudio"),
-                Command = ReactiveCommand.CreateFromTask(ReplaceSelectedAudioAsync)
-            });
-        }
-
-        if (SelectedParts is [UWavePart wavePart])
-        {
-            items.Add(new ContextActionItem
-            {
-                Icon = PackIconPhosphorIconsKind.MusicNotes,
-                Tip = L.S("NoteExtraction.Title"),
-                Command = ReactiveCommand.CreateFromTask(() => noteExtraction.RunAsync(wavePart))
-            });
-        }
-        TrackContextActions = items;
+                Icon = PackIconPhosphorIconsKind.Clipboard,
+                Tip = L.S("Common.Paste"),
+                Command = ReactiveCommand.Create(PasteParts),
+                HoldCommand = ReactiveCommand.Create(ClearPartsClipboard)
+            }]
+            : [];
     }
 
     // ── 操作方法存根 ──────────────────────────────────────────────────
@@ -2015,6 +1958,7 @@ public partial class EditorViewModel : NavigateViewModelBase, ICmdSubscriber, ID
         }
 
         DocManager.Inst.PartsClipboard = [.. SelectedParts.Select(p => p.Clone())];
+        RebuildTrackContextActions();
         if (!UseDesktopInput)
             ToastService.Enqueue(string.Format(L.S("Editor.Selection.Copied"), SelectedParts.Count), 1000);
     }
@@ -2041,6 +1985,14 @@ public partial class EditorViewModel : NavigateViewModelBase, ICmdSubscriber, ID
         }
         finally { DocManager.Inst.EndUndoGroup(); }
 
+    }
+
+    /// <summary>长按分片粘贴入口清空应用内分片剪贴板，并收起对应入口。</summary>
+    private void ClearPartsClipboard()
+    {
+        DocManager.Inst.PartsClipboard = null;
+        RebuildTrackContextActions();
+        ToastService.Enqueue(L.S("Editor.Clipboard.Cleared"));
     }
 
     public void PasteParts()
@@ -2445,10 +2397,7 @@ public partial class EditorViewModel : NavigateViewModelBase, ICmdSubscriber, ID
     {
         try
         {
-            if (await ConfirmExitAsync())
-            {
-                Navigator.NavigateBack(this);
-            }
+            await Navigator.CloseProjectAsync(this);
         }
         catch (Exception ex)
         {
@@ -2456,28 +2405,38 @@ public partial class EditorViewModel : NavigateViewModelBase, ICmdSubscriber, ID
         }
     }
 
+    /// <summary>工程存在进行中的手动保存或尚未持久化的编辑时提示用户。</summary>
+    internal bool RequiresCloseConfirmation => IsSavingProject ||
+        (OwnsSaveDocument() && (!DocManager.Inst.ChangesSaved || DocManager.Inst.HasOpenUndoGroup));
+
     /// <summary>
     /// 确认是否可以退出当前工程。
     /// </summary>
     /// <returns>已保存或用户确认退出时返回 true。</returns>
     public async Task<bool> ConfirmExitAsync()
     {
+        if (_manualSaveTask != null && !await _manualSaveTask) return false;
         // 同步格式读取器会继续运行；离开后丢弃结果，返回操作不等待读取。
-        if (!_projectLoaded) return true;
+        if (_loadedProject == null) return true;
+        if (!OwnsSaveDocument()) return false;
         if (DocManager.Inst.ChangesSaved)
         {
             return true;
         }
 
+        DocRevision revision = DocManager.Inst.Revision;
         byte actionRegister = await ShowExitEditorConfirmPopupAsync();
+        if (!OwnsSaveDocument() || revision != DocManager.Inst.Revision) return false;
         switch ((ExitEditorActionRegister)actionRegister)
         {
             case ExitEditorActionRegister.ExitWithoutSave:
+                ProjectSaveCoordinator.Inst.DismissRecovery();
                 Preferences.Default.RecoveryPath = string.Empty;
-                Preferences.Save();
-                return true;
+                await PreferencesWriter.Inst.SaveAsync();
+                await ServiceHub.FlushFileSystemAsync();
+                return OwnsSaveDocument() && revision == DocManager.Inst.Revision;
             case ExitEditorActionRegister.SaveAndExit:
-                return await Save();
+                return await Save() && OwnsSaveDocument() && DocManager.Inst.ChangesSaved;
             case ExitEditorActionRegister.Cancel:
             default:
                 return false;
@@ -2497,8 +2456,12 @@ public partial class EditorViewModel : NavigateViewModelBase, ICmdSubscriber, ID
         ProgressValue = 0;
         ProgressMessage = string.Empty;
         PlaybackManager.Inst.StopPlayback(); // 停止回放
+        IsPhonemizing = false;
+        PhonemizationMessage = string.Empty;
         PlaybackTimer.Stop(); // 停止定时器
         _autoSaveTimer?.Stop(); // 停止自动保存定时器
+        _loadedProject = null;
+        _preparedProject = null;
         _panMotion.Dispose();
         DocManager.Inst.RemoveSubscriber(this); // 取消订阅事件
 

@@ -14,12 +14,19 @@ namespace OpenUtau.Core.Util {
     public static class Preferences {
         public static SerializablePreferences Default { get; private set; }
 
+        /// <summary>可选宿主保存入口；由宿主捕获独立数据、合并请求并安排后台持久化。</summary>
+        public static Action? SaveOverride { get; set; }
+
         static Preferences() {
             Load();
         }
 
         public static void Save() {
             try {
+                if (SaveOverride != null) {
+                    SaveOverride();
+                    return;
+                }
                 File.WriteAllText(PathManager.Inst.PrefsFilePath,
                     Json.Serialize(Default, Json.WriteIndentedOptions),
                     Encoding.UTF8);
@@ -213,6 +220,9 @@ namespace OpenUtau.Core.Util {
             public bool ShowPrefs = true;
             public bool ShowTips = true;
             public string ThemeName = "System";
+            public string UiFontPath = string.Empty;
+            public string UiFontFamily = string.Empty;
+            public bool UseUiFontForNotes = false;
             public int DegreeStyle;
             public bool UseTrackColor = false;
             public bool ClearCacheOnQuit = false;
@@ -242,7 +252,7 @@ namespace OpenUtau.Core.Util {
             /// </summary>
             public bool DiffSingerMergeNearbyPhrases = false;
             public bool Metronome = false;
-            public bool SkipRenderingMutedTracks = false;
+            public bool SkipRenderingMutedTracks = true;
             public string Language = "system";
             public string? SortingOrder = null;
             public List<string> RecentFiles = new List<string>();
@@ -274,6 +284,7 @@ namespace OpenUtau.Core.Util {
             public bool ShowPlaybackNoteBounce = false;
             public EditTool EditTool = new EditTool();
             public bool PlayTone = true;
+            public bool PlaySineWhenNoSinger = true;
             /// <summary>Legacy; migrated to <see cref="RealTimePitchMode"/> on load.</summary>
             public bool RealTimePitchGeneration = false;
             public int RealTimePitchMode = (int)LivePitchMode.Off;
@@ -289,6 +300,7 @@ namespace OpenUtau.Core.Util {
             public Dictionary<string, string> DefaultWavtools = new Dictionary<string, string>();
             public string LyricHelper = string.Empty;
             public bool LyricsHelperBrackets = false;
+            public bool RenderStatusInTrackBar = true;
             public int OtoEditor = 0;
             public string VLabelerPath = string.Empty;
             public string SetParamPath = string.Empty;
@@ -362,13 +374,19 @@ namespace OpenUtau.Core.Util {
             /// <summary>待下次启动删除的插件文件，保存相对于插件目录的路径。</summary>
             public List<string> PendingPluginDeletions = [];
 
+            /// <summary>启用插件的相对文件路径；仅加载名单内的外部插件。</summary>
+            public List<string> EnabledPlugins = [];
+
+            /// <summary>待下次启动清除数据的插件稳定 ID。</summary>
+            public List<string> PendingPluginDataClears = [];
+
             /// <summary>各平台的界面图形后端回退顺序；空列表使用 Avalonia 默认配置，重启后生效。</summary>
             public Dictionary<string, List<string>> GraphicsBackendFallbackOrders = new();
 
             public double PlaybackRefreshRate = 20.0;
 
             /// <summary>回放时钢琴卷帘纵向滚动：0 = 关闭，1 = 边界滚动，2 = 保持居中。</summary>
-            public int PlaybackVerticalScroll = 0;
+            public int PlaybackVerticalScroll = 2;
 
             /// <summary>
             /// Android 全屏模式：0 = 始终，1 = 仅编辑页，2 = 关闭。
@@ -380,8 +398,8 @@ namespace OpenUtau.Core.Util {
             /// </summary>
             public bool AndroidKeepScreenAwakeWhileEditing = true;
 
-/// <summary>
-            /// Piano key behavior: 0=Silent, 1=SineWave, 2=SoundFont
+            /// <summary>
+            /// 钢琴键行为：0=静音，1=正弦波，2=SoundFont采样
             /// </summary>
             public int PianoKeyBehavior = 1;
 
@@ -390,10 +408,20 @@ namespace OpenUtau.Core.Util {
             /// </summary>
             public int PianoKeyLabelMode = 1;
 
+            /// <summary>是否在钢琴卷帘背景显示其它轨道中与当前片段重叠的音符。</summary>
+            public bool PianoRollShowGhostNotes = true;
+
             /// <summary>
-            /// 钢琴卷帘顶部时间标尺是否显示渲染波形；关闭时显示渲染进度。
+            /// 音符模式下单击/轻点空白处先显示新音符占位框；null 表示按界面默认（移动界面开启，桌面界面关闭）。
+            /// 关闭时恢复旧行为：移动端轻点直接创建音符，桌面端双击创建音符。
             /// </summary>
-            public bool ShowRenderWaveform = false;
+            public bool? PianoRollNoteCreationPreview = null;
+
+            /// <summary>钢琴卷帘音符上下各内缩的像素（音符间距）；null 表示按界面默认（移动界面 4，桌面界面 0）。</summary>
+            public int? PianoRollNoteVerticalInset = null;
+
+            /// <summary>钢琴卷帘音符圆角半径（像素）；null 表示按界面默认（移动界面 8，桌面界面 4）。</summary>
+            public int? PianoRollNoteCornerRadius = null;
 
             /// <summary>
             /// Path to SoundFont (SF2) file for piano key playback.
@@ -402,14 +430,14 @@ namespace OpenUtau.Core.Util {
             public string SoundFontPath = string.Empty;
 
             /// <summary>
-            /// Preferred audio backend. Empty string means auto-select based on platform.
+            /// 偏好的音频后端。空字符串表示根据平台自动选择。
             /// Supported values:
-            /// - "" or "Auto": Auto-select (default)
+            /// - "" or "Auto": 自动 (default)
             /// - "MiniAudio": Use MiniAudio (Windows/Linux/macOS/Android)
             /// - "NAudio": Use NAudio (Windows only)
             /// - "AudioTrack": Use Android AudioTrack (Android only)
             /// - "Dummy": Use dummy audio output (all platforms, no sound)
-            /// Platform-specific availability:
+            /// 特定平台的可用性：
             /// - Windows: MiniAudio, NAudio, Dummy
             /// - Linux/macOS: MiniAudio, Dummy
             /// - Android: MiniAudio, AudioTrack, Dummy

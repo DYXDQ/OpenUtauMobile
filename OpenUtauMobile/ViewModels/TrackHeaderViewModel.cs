@@ -1,6 +1,5 @@
 using System;
 using System.Diagnostics;
-using System.IO;
 using System.Linq;
 using System.Reactive;
 using System.Reactive.Disposables;
@@ -15,6 +14,8 @@ using OpenUtau.Core.ExpressionGraph;
 using OpenUtau.Core.Render;
 using OpenUtau.Core.Ustx;
 using OpenUtau.Core.Util;
+using OpenUtauMobile.Services;
+using OpenUtauMobile.Services.Dialogs;
 using OpenUtauMobile.Services.Tracks;
 using OpenUtauMobile.Themes.OpenUtauMobile.Runtime;
 using OpenUtauMobile.Themes.OpenUtauMobile.Runtime.Generation;
@@ -33,8 +34,8 @@ public class TrackHeaderViewModel : ViewModelBase, IDisposable
     private readonly UTrack _track;
     private readonly CompositeDisposable _disposable = [];
     private bool _isRefreshing;
-    private byte[]? _avatarData;
-    private bool _avatarInitialized;
+    private Task<Bitmap?>? _avatarRequest;
+    private bool _disposed;
 
     [Reactive] public string TrackName { get; set; } = string.Empty;
     [Reactive] public bool Muted { get; set; }
@@ -64,7 +65,6 @@ public class TrackHeaderViewModel : ViewModelBase, IDisposable
     public ReactiveCommand<Unit, Unit> SelectSingerCommand { get; }
     public ReactiveCommand<Control?, Unit> SelectPhonemizerCommand { get; }
     public ReactiveCommand<Unit, Unit> SelectRendererCommand { get; }
-    public ReactiveCommand<Unit, Unit> ShowSettingsCommand { get; }
     public ReactiveCommand<Unit, Unit> RemoveTrackCommand { get; }
     public ReactiveCommand<Unit, Unit> MoveUpCommand { get; }
     public ReactiveCommand<Unit, Unit> MoveDownCommand { get; }
@@ -104,7 +104,6 @@ public class TrackHeaderViewModel : ViewModelBase, IDisposable
         SelectPhonemizerCommand = ReactiveCommand.CreateFromTask<Control?>(SelectPhonemizer).DisposeWith(_disposable);
         // 选择渲染器命令
         SelectRendererCommand = ReactiveCommand.CreateFromTask(SelectRenderer).DisposeWith(_disposable);
-        ShowSettingsCommand = ReactiveCommand.CreateFromTask(() => TrackHeaderService.Inst.ShowTrackSettingsAsync(_track)).DisposeWith(_disposable);
         // 删除命令
         RemoveTrackCommand = ReactiveCommand.Create(RemoveTrack).DisposeWith(_disposable);
         // 上移命令
@@ -119,26 +118,59 @@ public class TrackHeaderViewModel : ViewModelBase, IDisposable
 
     private async Task SelectSinger()
     {
+        if (DocManager.Inst.HasOpenUndoGroup) return;
         UProject project = DocManager.Inst.Project;
+        TrackPreparationOwner pickerOwner = new(project, _track);
         USinger? originalSinger = _track.Singer;
         URenderSettings originalSettings = _track.RendererSettings.Clone();
         string? originalGraph = _track.ExpressionGraph;
-        USinger? singer = await TrackHeaderService.Inst.PickSingerAsync(originalSinger);
-        if (singer == null || ReferenceEquals(singer, originalSinger)
+        SingerPickerResult? result = await TrackHeaderService.Inst.PickSingerAsync(originalSinger);
+        if (result == null || _disposed || !pickerOwner.IsCurrent
             || !ReferenceEquals(project, DocManager.Inst.Project) || !project.tracks.Contains(_track)
             || !ReferenceEquals(originalSinger, _track.Singer) || originalGraph != _track.ExpressionGraph
             || originalSettings.renderer != _track.RendererSettings.renderer
             || originalSettings.resampler != _track.RendererSettings.resampler
             || originalSettings.wavtool != _track.RendererSettings.wavtool || DocManager.Inst.HasOpenUndoGroup) return;
-        SetSinger(singer);
+        if (result.Singer is { } singer)
+        {
+            await SetSingerAsync(singer);
+        }
+        else
+        {
+            TrackHeaderService.ClearSinger(project, _track);
+            Refresh();
+        }
     }
 
     /// <summary>切换歌手，并在同一撤销事务中校验轨道的表情图。</summary>
-    public void SetSinger(USinger singer)
+    public async Task SetSingerAsync(USinger singer)
     {
         UProject project = DocManager.Inst.Project;
-        if (!project.tracks.Contains(_track) || DocManager.Inst.HasOpenUndoGroup || ReferenceEquals(_track.Singer, singer)) return;
-        ApplySinger(project, singer);
+        if (_disposed || !project.tracks.Contains(_track) || DocManager.Inst.HasOpenUndoGroup || ReferenceEquals(_track.Singer, singer)) return;
+        TrackPreparationOwner owner = new(project, _track);
+        bool applied = false;
+        try
+        {
+            await TrackPreparationService.Inst.RunAsync(async loading =>
+            {
+                Phonemizer? phonemizer = await TrackPreparationService.PrepareSingerAsync(singer, loading);
+                string[] supported = await Task.Run(() => ExternalSingerPluginService.GetSupportedRenderers(singer));
+                string renderer = supported.Contains(_track.RendererSettings.renderer)
+                    ? _track.RendererSettings.renderer : await Task.Run(() => ExternalSingerPluginService.GetDefaultRenderer(singer));
+                // 渲染器首次构造也可能加载资源，在提交前预热缓存。
+                await Task.Run(() => OpenUtau.Core.Render.Renderers.GetOrCreate(renderer));
+                if (_disposed || !owner.IsCurrent || !TrackPreparationOwner.IsAvailable(singer)) return;
+                loading.SetIndeterminate(OpenUtauMobile.Helpers.L.S("TrackPreparation.Applying"));
+                ApplySinger(project, singer, phonemizer, renderer);
+                applied = true;
+            });
+        }
+        catch (Exception error)
+        {
+            Log.Error(error, "Failed to prepare track singer");
+            ErrorDialogService.Show(new ErrorDialogViewModel(new ErrorMessageNotification(error)));
+        }
+        if (!applied || !owner.IsSessionCurrent || !project.tracks.Contains(_track) || !ReferenceEquals(_track.Singer, singer)) return;
         // 保存最近使用的歌手；切换事务已经完成。
         if (!string.IsNullOrEmpty(singer.Id) && singer.Found)
         {
@@ -149,11 +181,14 @@ public class TrackHeaderViewModel : ViewModelBase, IDisposable
         }
         Preferences.Save();
         Refresh();
+        try { await VoiceColorMappingService.ValidateAsync(project, _track, true); }
+        catch (Exception error) { Log.Error(error, "Failed to remap track voice colors"); }
     }
 
     /// <summary>统一歌手、音素器、渲染设置和表情图的切换事务。</summary>
-    private void ApplySinger(UProject project, USinger singer)
+    private void ApplySinger(UProject project, USinger singer, Phonemizer? phonemizer, string renderer)
     {
+        Stopwatch commit = Stopwatch.StartNew();
         DocManager.Inst.StartUndoGroup("切换歌手");
         try
         {
@@ -161,15 +196,8 @@ public class TrackHeaderViewModel : ViewModelBase, IDisposable
             // 执行切换歌手命令
             DocManager.Inst.ExecuteCmd(new TrackChangeSingerCommand(DocManager.Inst.Project, _track, singer));
             // 切音素器
-            if (!string.IsNullOrEmpty(singer.Id) &&
-                Preferences.Default.SingerPhonemizers.TryGetValue(singer.Id, out string? phonemizerName) &&
-                TryChangePhonemizer(phonemizerName))
-            {
-            }
-            else if (!string.IsNullOrEmpty(singer.DefaultPhonemizer))
-            {
-                TryChangePhonemizer(singer.DefaultPhonemizer);
-            }
+            if (phonemizer != null)
+                DocManager.Inst.ExecuteCmd(new TrackChangePhonemizerCommand(project, _track, phonemizer));
 
             // 切渲染器
             if (!singer.Found) // 默认渲染器
@@ -177,36 +205,46 @@ public class TrackHeaderViewModel : ViewModelBase, IDisposable
                 URenderSettings settings = new();
                 DocManager.Inst.ExecuteCmd(new TrackChangeRenderSettingCommand(DocManager.Inst.Project, _track, settings));
             }
-            else if (singer.SingerType != _track.RendererSettings.Renderer?.SingerType)
+            else if (renderer != _track.RendererSettings.renderer)
             {
                 URenderSettings settings = new()
                 {
-                    renderer = Renderers.GetDefaultRenderer(singer.SingerType), // 根据歌手类型
+                    renderer = renderer,
                 };
                 DocManager.Inst.ExecuteCmd(new TrackChangeRenderSettingCommand(DocManager.Inst.Project, _track, settings));
             }
 
             TrackExpressionGraphSelection.Revalidate(project, _track);
-            DocManager.Inst.ExecuteCmd(new VoiceColorRemappingNotification(_track.TrackNo, true));
         }
-        finally { DocManager.Inst.EndUndoGroup(); }
+        catch
+        {
+            DocManager.Inst.RollBackUndoGroup();
+            throw;
+        }
+        finally
+        {
+            try { if (DocManager.Inst.HasOpenUndoGroup) DocManager.Inst.EndUndoGroup(); }
+            finally { Log.Information("轨道提交 Singer：{Milliseconds:F2} ms", commit.Elapsed.TotalMilliseconds); }
+        }
     }
 
     private async Task SelectPhonemizer(Control? anchor)
     {
-        Phonemizer? phonemizer = await TrackHeaderService.Inst.PickPhonemizerAsync(_track.Phonemizer?.Name, anchor);
-        if (phonemizer != null) SetPhonemizer(phonemizer);
+        if (DocManager.Inst.HasOpenUndoGroup) return;
+        TrackPreparationOwner owner = new(DocManager.Inst.Project, _track);
+        Phonemizer? phonemizer = await TrackHeaderService.Inst.PickPhonemizerAsync(_track.Phonemizer?.Id, anchor);
+        if (!_disposed && owner.IsCurrent && phonemizer != null) SetPhonemizer(phonemizer);
     }
 
     public void SetPhonemizer(Phonemizer phonemizer)
     {
-        if (!DocManager.Inst.Project.tracks.Contains(_track) || DocManager.Inst.HasOpenUndoGroup || _track.Phonemizer?.GetType() == phonemizer.GetType()) return;
+        if (!DocManager.Inst.Project.tracks.Contains(_track) || DocManager.Inst.HasOpenUndoGroup || _track.Phonemizer?.Id == phonemizer.Id) return;
         Log.Information("正在为轨道 {TrackName} 选择音素器 {PhonemizerName}", TrackName, phonemizer.Name);
 
         DocManager.Inst.StartUndoGroup("切换音素器");
         DocManager.Inst.ExecuteCmd(new TrackChangePhonemizerCommand(DocManager.Inst.Project, _track, phonemizer));
         DocManager.Inst.EndUndoGroup();
-        string? name = phonemizer.GetType().FullName;
+        string? name = phonemizer.Id;
         if (string.IsNullOrEmpty(name))
         {
             return;
@@ -255,7 +293,7 @@ public class TrackHeaderViewModel : ViewModelBase, IDisposable
     public void SetRenderer(string renderer)
     {
         if (!DocManager.Inst.Project.tracks.Contains(_track) || DocManager.Inst.HasOpenUndoGroup || _track.Singer is not { Found: true } singer ||
-            !Renderers.GetSupportedRenderers(singer.SingerType).Contains(renderer) || _track.RendererSettings.renderer == renderer) return;
+            !OpenUtauMobile.Services.ExternalSingerPluginService.GetSupportedRenderers(singer).Contains(renderer) || _track.RendererSettings.renderer == renderer) return;
         URenderSettings settings = _track.RendererSettings.Clone();
         settings.renderer = renderer;
         DocManager.Inst.StartUndoGroup();
@@ -293,27 +331,6 @@ public class TrackHeaderViewModel : ViewModelBase, IDisposable
         try { DocManager.Inst.ExecuteCmd(command); }
         finally { if (ownGroup) DocManager.Inst.EndUndoGroup(); }
         RefreshMix();
-    }
-
-    private bool TryChangePhonemizer(string phonemizerName)
-    {
-        try
-        {
-            PhonemizerFactory? factory = PhonemizerFactory.Get(phonemizerName);
-            Phonemizer? phonemizer = factory?.Create();
-            if (phonemizer != null)
-            {
-                DocManager.Inst.ExecuteCmd(
-                    new TrackChangePhonemizerCommand(DocManager.Inst.Project, _track, phonemizer));
-                return true;
-            }
-        }
-        catch (Exception e)
-        {
-            Log.Error(e, $"无法加载音素器 {phonemizerName}");
-        }
-
-        return false;
     }
 
     private void RemoveTrack()
@@ -382,34 +399,19 @@ public class TrackHeaderViewModel : ViewModelBase, IDisposable
         Refresh();
     }
 
-    private void RefreshAvatar()
+    /// <summary>只在头像数据变化时请求后台解码，避免刷新轨道头时阻塞 UI。</summary>
+    private async void RefreshAvatar()
     {
-        byte[]? avatarData = _track.Singer?.AvatarData;
-        if (_avatarInitialized && ReferenceEquals(_avatarData, avatarData)) return;
-        _avatarInitialized = true;
-        _avatarData = avatarData;
-        SingerIcon?.Dispose();
+        if (_disposed) return;
+        Task<Bitmap?> request = SingerAvatarCache.GetAsync(_track.Singer);
+        if (ReferenceEquals(_avatarRequest, request)) return;
+        _avatarRequest = request;
         SingerIcon = null;
-        if (avatarData == null)
-        {
-            SingerIcon = null;
-            HasSingerAvatar = false;
-            return;
-        }
-
-        try
-        {
-            using MemoryStream stream = new(avatarData);
-            SingerIcon = new Bitmap(stream);
-            HasSingerAvatar = true;
-        }
-        catch (Exception e)
-        {
-            SingerIcon = null;
-            HasSingerAvatar = false;
-            Debug.WriteLine(e);
-            Log.Error(e, "Failed to decode avatar.");
-        }
+        HasSingerAvatar = false;
+        Bitmap? bitmap = await request;
+        if (!ReferenceEquals(_avatarRequest, request)) return;
+        SingerIcon = bitmap;
+        HasSingerAvatar = bitmap != null;
     }
 
     /// <summary>
@@ -424,12 +426,12 @@ public class TrackHeaderViewModel : ViewModelBase, IDisposable
             RefreshMixFields();
 
             USinger? singer = _track.Singer;
-            SingerName = singer?.Name ?? string.Empty; // 为什么 Core 项目里面乱写null啊啊啊啊！！！~~~
-            SingerAvatarName = singer?.LocalizedName ?? string.Empty;
+            SingerName = singer?.LocalizedName ?? string.Empty;
+            SingerAvatarName = SingerName;
             SingerType = singer?.SingerType ?? USingerType.Classic;
             HasSinger = singer != null;
             PhonemizerTag = _track.Phonemizer?.Tag ?? string.Empty;
-            RendererName = _track.RendererSettings.renderer ?? string.Empty;
+            RefreshRendererName();
             RefreshAvatar();
         }
         finally
@@ -438,12 +440,16 @@ public class TrackHeaderViewModel : ViewModelBase, IDisposable
         }
     }
 
+    /// <summary>显示实际启用的正弦后备渲染器，保留正常渲染器的已配置名称。</summary>
+    internal void RefreshRendererName() => RendererName = _track.RendererSettings.Renderer is SineRenderer sine
+        ? sine.ToString() : _track.RendererSettings.renderer ?? string.Empty;
+
     public void Dispose()
     {
+        _disposed = true;
+        _avatarRequest = null;
         _disposable.Dispose();
-        SingerIcon?.Dispose();
         SingerIcon = null;
-        _avatarData = null;
         GC.SuppressFinalize(this);
     }
 

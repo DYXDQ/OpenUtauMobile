@@ -1,14 +1,14 @@
 ﻿using System;
 using System.Collections.Generic;
-using System.Collections.ObjectModel;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reactive;
 using System.Threading;
 using System.Threading.Tasks;
-using DynamicData.Binding;
 using OpenUtau.Core.Util;
 using OpenUtauMobile.Helpers;
+using OpenUtauMobile.Services.Dialogs;
 using OpenUtauMobile.Storage;
 using ReactiveUI;
 using ReactiveUI.Fody.Helpers;
@@ -32,15 +32,15 @@ public abstract class FilePickerBaseViewModel : PopupViewModelBase
 {
     [Reactive] public string Title { get; set; }
 
-    /// <summary>当前路径下经过过滤的文件和文件夹</summary>
-    [Reactive]
-    public ObservableCollectionExtended<FileSystemInfo> AllItems { get; set; } = [];
-
     [Reactive] public string CurrentPath { get; set; }
 
     /// <summary>正在加载目录内容</summary>
     [Reactive]
     public bool IsLoading { get; set; }
+
+    /// <summary>后台检查确认当前目录存在，供选择和保存命令使用。</summary>
+    [Reactive]
+    public bool IsDirectoryAvailable { get; private set; }
 
     /// <summary>是否显示空状态面板（无内容或异常时）</summary>
     [Reactive]
@@ -59,18 +59,34 @@ public abstract class FilePickerBaseViewModel : PopupViewModelBase
 
     public virtual bool IsMultiSelect => false;
     public bool HasFooter => IsMultiSelect || Mode != FilePickerMode.OpenFile;
+    public bool SupportsCreateFolder => Mode is FilePickerMode.OpenFolder or FilePickerMode.SaveFile;
     public virtual string SelectionSummary => string.Empty;
     public virtual ReactiveCommand<Unit, Unit>? ConfirmCommand => null;
 
-    /// <summary>单选与多选共用的文件行，多选子类附加勾选状态。</summary>
-    public ObservableCollection<FilePickerEntry> Entries { get; } = [];
+    /// <summary>后台准备并一次性发布的当前目录文件行。</summary>
+    [Reactive]
+    public IReadOnlyList<FilePickerEntry> Entries { get; private set; } = [];
 
     public ReactiveCommand<FileSystemInfo, Unit> SelectItemCommand { get; }
     public ReactiveCommand<Unit, Unit> GoUpCommand { get; }
     public ReactiveCommand<Unit, Unit> CloseCommand { get; }
 
+    /// <summary>在当前目录新建文件夹。</summary>
+    public ReactiveCommand<Unit, Unit> CreateFolderCommand { get; }
+
+    /// <summary>目录已加载且没有正在处理的保存或新建操作。</summary>
+    protected IObservable<bool> DirectoryActionsAvailable { get; }
+
+    [Reactive]
+    private bool IsHandlingDirectoryAction { get; set; }
+
     protected readonly string[] Filters;
     private CancellationTokenSource _cts = new();
+    private bool _initialPathPending = true;
+    private bool _publishingPath;
+
+    /// <summary>选择器关闭后不再接收晚到的磁盘查询结果。</summary>
+    protected bool IsClosed { get; private set; }
 
     /// <summary>
     /// 仅供设计器使用
@@ -80,29 +96,14 @@ public abstract class FilePickerBaseViewModel : PopupViewModelBase
     protected FilePickerBaseViewModel(string title, string[] filters, string initialPath = "")
     {
         Title = title;
-        Filters = filters;
-        AllItems.CollectionChanged += (_, _) =>
-        {
-            Entries.Clear();
-            foreach (FileSystemInfo item in AllItems)
-            {
-                Entries.Add(CreateEntry(item));
-            }
-        };
-
-        if (FilePickerWorkspace.IsSandboxed)
-            initialPath = FilePickerWorkspace.NormalizeDirectory(initialPath);
-        if (!Directory.Exists(initialPath))
-            initialPath = string.Empty;
+        Filters = [.. filters];
 
         if (!string.IsNullOrEmpty(initialPath))
             CurrentPath = initialPath;
         else
-            CurrentPath = FilePickerWorkspace.IsSandboxed ? FilePickerWorkspace.Root : OperatingSystem.IsAndroid()
-                ? "/sdcard"
-                : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            CurrentPath = DefaultDirectory;
 
-        // 构造时先置为加载中，等 View 附加到视觉树后再真正开始 I/O
+        // 构造时立即显示加载状态，目录 I/O 由下方异步请求在后台执行。
         IsLoading = true;
 
         this.WhenAnyValue(x => x.IsLoading)
@@ -112,76 +113,109 @@ public abstract class FilePickerBaseViewModel : PopupViewModelBase
             });
 
         this.WhenAnyValue(x => x.CurrentPath)
-            .Subscribe(_ => RefreshItemsAsync().ConfigureAwait(false));
+            .Subscribe(path =>
+            {
+                if (!_publishingPath) _ = RefreshItemsAsync();
+            });
 
         SelectItemCommand = ReactiveCommand.Create<FileSystemInfo>(SelectItem);
-        GoUpCommand = ReactiveCommand.Create(GoUp);
-        CloseCommand = ReactiveCommand.Create(RequestBack);
+        GoUpCommand = ReactiveCommand.Create(() => { TryGoUp(); });
+        CloseCommand = ReactiveCommand.Create(() => ClosePicker(null));
+        DirectoryActionsAvailable = this.WhenAnyValue(x => x.IsDirectoryAvailable, x => x.IsLoading,
+            x => x.IsHandlingDirectoryAction, (available, loading, handling) => available && !loading && !handling);
+        CreateFolderCommand = ReactiveCommand.CreateFromTask(
+            () => RunDirectoryActionAsync(CreateFolderAsync), DirectoryActionsAvailable);
     }
 
+    /// <summary>同一选择器内的保存与新建依次处理，确保子弹窗只响应各自的确认。</summary>
+    protected async Task RunDirectoryActionAsync(Func<Task> action)
+    {
+        if (IsClosed || IsHandlingDirectoryAction) return;
+        IsHandlingDirectoryAction = true;
+        try { await action(); }
+        finally { IsHandlingDirectoryAction = false; }
+    }
+
+    /// <summary>接收单级目录名，在后台创建后刷新原目录。</summary>
+    private async Task CreateFolderAsync()
+    {
+        string directory = CurrentPath;
+        string? name = await TextInputPopupService.ShowAsync(L.S("Sandbox.NewFolder"), string.Empty,
+            L.S("Sandbox.Name"), validate: SandboxFileService.ValidateName);
+        if (name == null || IsClosed || CurrentPath != directory) return;
+
+        string? error = null;
+        try
+        {
+            if (!await Task.Run(() => TryCreateFolder(directory, name)))
+                error = L.S("Sandbox.AlreadyExists");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            error = ex.Message;
+        }
+
+        if (error != null)
+        {
+            if (!IsClosed)
+                await OptionConfirmPopupService.ShowAsync(L.S("FilePicker.CreateFolderFailed"), error,
+                    [new OptionConfirmOption(L.S("Common.Confirm"), "ok", isPrimary: true, isDefault: true)]);
+            return;
+        }
+
+        ToastService.Enqueue(string.Format(L.S("FilePicker.FolderCreated"), name));
+        if (!IsClosed && CurrentPath == directory) await RefreshItemsAsync();
+    }
+
+    /// <summary>检查文件和目录的同名冲突，再创建单级子目录。</summary>
+    private static bool TryCreateFolder(string directory, string name)
+    {
+        if (FilePickerWorkspace.IsSandboxed) directory = new SandboxFileService(() => false).Resolve(directory);
+        if (!Directory.Exists(directory)) throw new DirectoryNotFoundException(directory);
+
+        string path = Path.Combine(directory, name);
+        if (Path.Exists(path)) return false;
+        try { Directory.CreateDirectory(path); }
+        catch (IOException) when (Path.Exists(path)) { return false; }
+        return true;
+    }
+
+    /// <summary>在后台准备排序后的目录行，UI 仅发布当前请求的结果。</summary>
     public async Task RefreshItemsAsync()
     {
+        if (IsClosed) return;
         // 先取消旧目录请求，路径无效时也不能让旧列表重新出现。
         CancellationTokenSource previous = _cts;
         _cts = new CancellationTokenSource();
         CancellationToken token = _cts.Token;
+        string requestedPath = CurrentPath;
+        bool initialPath = _initialPathPending;
+        _initialPathPending = false;
+        bool showFiles = ShowFiles;
+        IsLoading = true;
+        IsDirectoryAvailable = false;
+        IsAccessDenied = false;
         await previous.CancelAsync();
         previous.Dispose();
         if (token.IsCancellationRequested) return;
 
-        if (FilePickerWorkspace.IsSandboxed)
-        {
-            string allowedPath = FilePickerWorkspace.NormalizeDirectory(CurrentPath);
-            if (allowedPath != CurrentPath)
-            {
-                CurrentPath = allowedPath;
-                return;
-            }
-        }
-        if (!Directory.Exists(CurrentPath))
-        {
-            AllItems.Clear();
-            IsLoading = false;
-            return;
-        }
-
-        IsLoading = true;
-        IsAccessDenied = false;
-
         try
         {
-            DirectoryInfo currentDir = new(CurrentPath);
+            // 后台排序使用本次请求的文化快照，不读取随后可能变化的全局偏好。
+            string sortingOrder = Preferences.Default.SortingOrder
+                ?? LocalizationManager.ResolveLanguagePreference(Preferences.Default.Language);
+            DirectorySnapshot snapshot = await Task.Run(
+                () => ReadDirectory(requestedPath, initialPath, showFiles, sortingOrder, token), token);
+            if (token.IsCancellationRequested || IsClosed) return;
+            _publishingPath = true;
+            try { CurrentPath = snapshot.Path; }
+            finally { _publishingPath = false; }
+            IsDirectoryAvailable = snapshot.Exists;
+            Entries = snapshot.Entries;
 
-            List<FileSystemInfo> items = await Task.Run(() =>
+            if (snapshot.Entries.Length == 0)
             {
-                token.ThrowIfCancellationRequested();
-                IEnumerable<DirectoryInfo> dirs = currentDir.GetDirectories()
-                    .LocalizedOrderBy(d => d.Name);
-                IEnumerable<FileSystemInfo> result = dirs;
-                if (ShowFiles)
-                {
-                    IEnumerable<FileInfo> files = currentDir.GetFiles()
-                        .Where(f => MatchesFilter(f.Name))
-                        .LocalizedOrderBy(f => f.Name);
-                    result = result.Concat(files);
-                }
-
-                return result.ToList();
-            }, token);
-
-            if (token.IsCancellationRequested) return;
-
-            AllItems.Load(items);
-
-            if (items.Count == 0)
-            {
-                bool hasAnyContent = await Task.Run(() =>
-                        currentDir.GetFiles().Length > 0 || currentDir.GetDirectories().Length > 0,
-                    token);
-
-                if (token.IsCancellationRequested) return;
-
-                EmptyStateMessage = hasAnyContent
+                EmptyStateMessage = snapshot.HasAnyContent
                     ? L.S("FilePicker.NoMatch")
                     : L.S("FilePicker.Empty");
                 ShowEmptyState = true;
@@ -197,8 +231,8 @@ public abstract class FilePickerBaseViewModel : PopupViewModelBase
         }
         catch (UnauthorizedAccessException)
         {
-            if (token.IsCancellationRequested) return;
-            AllItems.Clear();
+            if (token.IsCancellationRequested || IsClosed) return;
+            Entries = [];
             EmptyStateMessage = L.S("FilePicker.AccessDenied");
             IsAccessDenied = true;
             ShowEmptyState = true;
@@ -206,8 +240,8 @@ public abstract class FilePickerBaseViewModel : PopupViewModelBase
         }
         catch (Exception ex)
         {
-            if (token.IsCancellationRequested) return;
-            AllItems.Clear();
+            if (token.IsCancellationRequested || IsClosed) return;
+            Entries = [];
             EmptyStateMessage = L.S("FilePicker.AccessDenied");
             IsAccessDenied = true;
             ShowEmptyState = true;
@@ -215,9 +249,77 @@ public abstract class FilePickerBaseViewModel : PopupViewModelBase
         }
         finally
         {
-            if (!token.IsCancellationRequested)
+            if (!token.IsCancellationRequested && !IsClosed)
                 IsLoading = false;
         }
+    }
+
+    /// <summary>后台遍历目录并准备文件行，避免行绑定再次访问文件系统。</summary>
+    private DirectorySnapshot ReadDirectory(string path, bool initialPath, bool showFiles,
+        string sortingOrder, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (FilePickerWorkspace.IsSandboxed) path = FilePickerWorkspace.NormalizeDirectory(path);
+        bool exists = Directory.Exists(path);
+        if (initialPath && !exists)
+        {
+            path = DefaultDirectory;
+            exists = Directory.Exists(path);
+        }
+        if (!exists) return new(path, false, [], false);
+
+        List<FilePickerEntry> directories = [];
+        List<FilePickerEntry> files = [];
+        bool hasAnyContent = false;
+        foreach (FileSystemInfo item in new DirectoryInfo(path).EnumerateFileSystemInfos())
+        {
+            token.ThrowIfCancellationRequested();
+            hasAnyContent = true;
+            if (item is DirectoryInfo)
+            {
+                directories.Add(CreateEntry(item, null));
+                continue;
+            }
+            if (!showFiles || item is not FileInfo file || !MatchesFilter(file.Name)) continue;
+
+            long? size = null;
+            try { size = file.Length; }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            files.Add(CreateEntry(file, size));
+        }
+        token.ThrowIfCancellationRequested();
+        LocalizedComparer comparer = new(CultureInfo.GetCultureInfo(sortingOrder));
+        FilePickerEntry[] entries =
+        [
+            .. directories.OrderBy(entry => entry.Name, comparer),
+            .. files.OrderBy(entry => entry.Name, comparer),
+        ];
+        return new(path, true, entries, hasAnyContent);
+    }
+
+    /// <summary>默认浏览目录仅做路径计算，不在 UI 检查磁盘。</summary>
+    private static string DefaultDirectory => FilePickerWorkspace.IsSandboxed ? FilePickerWorkspace.Root
+        : OperatingSystem.IsAndroid() ? "/sdcard"
+        : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+
+    /// <summary>准备完毕并可直接绑定的目录快照。</summary>
+    private sealed record DirectorySnapshot(string Path, bool Exists, FilePickerEntry[] Entries, bool HasAnyContent);
+
+    /// <summary>关闭选择器并停止发布正在读取的目录结果。</summary>
+    protected void ClosePicker(object? result)
+    {
+        if (IsClosed) return;
+        IsClosed = true;
+        _cts.Cancel();
+        RaiseClose(result);
+    }
+
+    /// <summary>Android 系统返回优先导航到上级目录。</summary>
+    public override void RequestBack()
+    {
+        if (OperatingSystem.IsAndroid() && TryGoUp()) return;
+        ClosePicker(null);
     }
 
     /// <summary>
@@ -265,24 +367,26 @@ public abstract class FilePickerBaseViewModel : PopupViewModelBase
     /// <summary>SaveFile 模式：强制后缀（含点）。</summary>
     public virtual string Extension => string.Empty;
 
-    /// <summary>SaveFile 模式：覆盖同名文件时显示的警告消息。</summary>
-    public virtual string WarningMessage { get; set; } = string.Empty;
-
-    /// <summary>SaveFile 模式：是否显示覆盖警告。</summary>
-    public virtual bool IsShowingWarningMessage { get; set; }
+    /// <summary>SaveFile 模式：是否提示文件名格式无效。</summary>
+    public virtual bool HasInvalidFileName { get; protected set; }
 
     // ── 点击条目时的确认逻辑，由子类实现 ────────────────────────────────
     /// <summary>点击条目时的确认逻辑，由子类实现。</summary>
     protected abstract void SelectItem(FileSystemInfo item);
 
-    protected virtual FilePickerEntry CreateEntry(FileSystemInfo item) => new(item);
+    /// <summary>在后台创建文件行。勾选状态只在 UI 绑定时读取。</summary>
+    protected virtual FilePickerEntry CreateEntry(FileSystemInfo item, long? size) => new(item, size);
 
 
-    private void GoUp()
+    /// <summary>导航到上级目录，并返回是否成功切换路径。</summary>
+    private bool TryGoUp()
     {
-        if (FilePickerWorkspace.IsSandboxed && CurrentPath == FilePickerWorkspace.Root) return;
+        if (string.IsNullOrWhiteSpace(CurrentPath) ||
+            (FilePickerWorkspace.IsSandboxed && CurrentPath == FilePickerWorkspace.Root)) return false;
         DirectoryInfo? parentDir = Directory.GetParent(CurrentPath);
-        if (parentDir != null)
-            CurrentPath = parentDir.FullName;
+        if (parentDir == null) return false;
+
+        CurrentPath = parentDir.FullName;
+        return true;
     }
 }

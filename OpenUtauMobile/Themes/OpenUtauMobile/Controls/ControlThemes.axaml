@@ -15,6 +15,7 @@
                 <MergeResourceInclude Source="avares://OpenUtauMobile/Themes/OpenUtauMobile/Controls/NavigationPage.axaml" />
                 <MergeResourceInclude Source="avares://OpenUtauMobile/Themes/OpenUtauMobile/Controls/TabbedPage.axaml" />
                 <MergeResourceInclude Source="avares://OpenUtauMobile/Themes/OpenUtauMobile/Controls/RadioButton.axaml" />
+                <MergeResourceInclude Source="avares://OpenUtauMobile/Themes/OpenUtauMobile/Controls/FilterChip.axaml" />
                 <MergeResourceInclude Source="avares://OpenUtauMobile/Themes/OpenUtauMobile/Controls/Expander.axaml" />
                 <MergeResourceInclude Source="avares://OpenUtauMobile/Themes/OpenUtauMobile/Controls/ProgressBar.axaml" />
                 <MergeResourceInclude Source="avares://OpenUtauMobile/Themes/OpenUtauMobile/Controls/AutoCompleteBox.axaml" />
@@ -60,6 +61,7 @@
                 <MergeResourceInclude Source="avares://OpenUtauMobile/Themes/OpenUtauMobile/Controls/TabStripItem.axaml" />
                 <MergeResourceInclude Source="avares://OpenUtauMobile/Themes/OpenUtauMobile/Controls/TextBox.axaml" />
                 <MergeResourceInclude Source="avares://OpenUtauMobile/Themes/OpenUtauMobile/Controls/ToggleButton.axaml" />
+                <MergeResourceInclude Source="avares://OpenUtauMobile/Themes/OpenUtauMobile/Controls/FloatingToolbar.axaml" />
                 <MergeResourceInclude Source="avares://OpenUtauMobile/Themes/OpenUtauMobile/Controls/ToggleSwitch.axaml" />
                 <MergeResourceInclude Source="avares://OpenUtauMobile/Themes/OpenUtauMobile/Controls/ToolTip.axaml" />
                 <MergeResourceInclude Source="avares://OpenUtauMobile/Themes/OpenUtauMobile/Controls/TransitioningContentControl.axaml" />

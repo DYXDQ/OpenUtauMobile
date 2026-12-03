@@ -1,10 +1,13 @@
 using System;
 using System.IO;
 using System.Reactive;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.JavaScript;
 using System.Text;
 using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Browser;
+using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Media;
 using Avalonia.Threading;
 using ReactiveUI.Avalonia;
@@ -14,9 +17,11 @@ using OpenUtauMobile;
 using OpenUtauMobile.Helpers;
 using OpenUtauMobile.Services;
 using OpenUtauMobile.Services.Graphics;
+using OpenUtauMobile.ViewModels;
 using OpenUtauMobile.Browser.Services.Graphics;
 using OpenUtauMobile.Browser.Services.Platform;
 using OpenUtauMobile.Browser.Services;
+using OpenUtauMobile.Browser.Services.Audio;
 using Serilog;
 
 internal sealed partial class Program
@@ -31,12 +36,26 @@ internal sealed partial class Program
                     reactiveUIBuilder.WithExceptionHandler(Observer.Create<Exception>(HandleReactiveException));
                 });
             await BrowserExternalUrlLauncher.InitializeAsync();
+            await BrowserAudioInterop.InitializeAsync();
+            if (BrowserAudioInterop.CanSelectDevice)
+            {
+                ServiceHub.AudioDevicePickerFactory = onRouteChanged => new BrowserAudioDevicePicker(onRouteChanged);
+                ServiceHub.GetSystemAudioOutputDevices = BrowserAudioInterop.GetCurrentDevices;
+            }
             BrowserGraphicsBackendPreferenceStore graphicsStore = await BrowserGraphicsBackendPreferenceStore.CreateAsync();
             BrowserGraphicsBackendProvider graphicsProvider = new();
             GraphicsBackendService graphicsService = new(graphicsProvider, graphicsStore);
             ServiceHub.GraphicsBackendService = graphicsService;
             await appBuilder.StartBrowserAppAsync("out",
                 BrowserGraphicsBackendProvider.CreatePlatformOptions(graphicsService.StartupFallbackOrder));
+            await Dispatcher.UIThread.InvokeAsync(() =>
+            {
+                if (Application.Current?.ApplicationLifetime is ISingleViewApplicationLifetime
+                    { MainView.DataContext: MainViewModel mainViewModel })
+                {
+                    new BrowserPageLeaveGuard(mainViewModel);
+                }
+            });
         }
         catch (Exception ex)
         {
@@ -109,15 +128,20 @@ internal sealed partial class Program
 
     private static void InitLogging()
     {
-        AppLogging.Initialize();
         // 浏览器控制台输出需要跨线程代理，避免逐条输出拖动命令及已捕获异常。
-        Log.Logger = new LoggerConfiguration()
+        LoggerConfiguration configuration = new LoggerConfiguration()
             .MinimumLevel.Information()
-            .WriteTo.Sink(new BrowserConsoleLogSink())
-            .WriteTo.Sink(PluginLoadErrorReporter.Instance)
-            .CreateLogger();
-        Log.Information("==========Start logging==========");
+            .WriteTo.Sink(new BrowserConsoleLogSink());
+        AppLogging.Initialize(logPlatformInfo: logger =>
+        {
+            logger.Information("运行平台：浏览器");
+            logger.Information("进程架构：{ProcessArchitecture:l}", RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant());
+            AppLogging.LogOperatingSystem(logger, GetHostOsType(), null, null, null, null);
+        }, configuration: configuration);
     }
+
+    [JSImport("getHostOsType", "OpenUtauMobileStartupInfo")]
+    private static partial string? GetHostOsType();
 
     private static void InitAudioOutput()
     {
@@ -133,7 +157,7 @@ internal sealed partial class Program
             Log.Warning("Preferred backend {Backend} failed to initialize; falling back.", pref);
         }
 
-        string[] fallbackOrder = ["Dummy"];
+        string[] fallbackOrder = ["WebAudio", "Dummy"];
 
         foreach (string backend in fallbackOrder)
         {
@@ -152,6 +176,10 @@ internal sealed partial class Program
         {
             switch (backend)
             {
+                case "WebAudio":
+                    PlaybackManager.Inst.AudioOutput = new BrowserAudioOutput();
+                    Log.Information("Using Web Audio output.");
+                    return true;
                 case "Dummy":
                     PlaybackManager.Inst.AudioOutput = new DummyAudioOutput();
                     Log.Information("Using Dummy audio backend (silent).");

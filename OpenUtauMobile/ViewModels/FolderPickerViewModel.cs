@@ -21,7 +21,7 @@ public class FolderPickerViewModel : FilePickerBaseViewModel
     public FolderPickerViewModel(string title, string initialPath = "")
         : base(title, filters: [], initialPath)
     {
-        SelectCurrentFolderCommand = ReactiveCommand.Create(SelectCurrentFolder);
+        SelectCurrentFolderCommand = ReactiveCommand.Create(SelectCurrentFolder, DirectoryActionsAvailable);
     }
 
     protected override void SelectItem(FileSystemInfo item)
@@ -32,5 +32,5 @@ public class FolderPickerViewModel : FilePickerBaseViewModel
     }
 
     private void SelectCurrentFolder()
-        => RaiseClose(CurrentPath);
+        => ClosePicker(CurrentPath);
 }

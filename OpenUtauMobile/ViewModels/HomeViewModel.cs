@@ -68,13 +68,13 @@ public class HomeViewModel : NavigateViewModelBase
 
     public HomeViewModel(MainViewModel navigator) : base(navigator)
     {
-        NewCommand = ReactiveCommand.Create(New);
-        OpenCommand = ReactiveCommand.Create(Open);
+        NewCommand = ReactiveCommand.CreateFromTask(NewAsync);
+        OpenCommand = ReactiveCommand.CreateFromTask(OpenAsync);
         SingersCommand = ReactiveCommand.Create(Singers);
         OptionsCommand = ReactiveCommand.Create(Options);
         OpenRecentCommand = ReactiveCommand.CreateFromTask<string>(OpenRecent);
         RemoveRecentCommand = ReactiveCommand.Create<string>(RemoveRecent);
-        OpenRecoveryCommand = ReactiveCommand.Create(OpenRecovery);
+        OpenRecoveryCommand = ReactiveCommand.CreateFromTask(OpenRecoveryAsync);
         DismissRecoveryCommand = ReactiveCommand.Create(DismissRecovery);
     }
 
@@ -85,17 +85,8 @@ public class HomeViewModel : NavigateViewModelBase
 
     private async Task OpenRecent(string path)
     {
-        if (string.IsNullOrEmpty(path)) return;
-        // 存储访问放到后台；等待期间仍可从主页导航到其他页面。
-        bool exists = await Task.Run(() => File.Exists(path));
-        if (Navigator.CurrentViewModel != this) return;
-        if (!exists)
-        {
-            ErrorDialogService.Show(new ErrorDialogViewModel(
-                new ErrorMessageNotification(new FileNotFoundException(null, path))));
-            return;
-        }
-        Navigator.Navigate(new EditorViewModel(Navigator, new ProjectOpenOptions(path)));
+        if (!string.IsNullOrEmpty(path))
+            await Navigator.OpenProjectAsync(this, new(path));
     }
 
     private void RemoveRecent(string path)
@@ -106,13 +97,15 @@ public class HomeViewModel : NavigateViewModelBase
         RecentProjects.Remove(path);
     }
 
-    private void New()
+    /// <summary>后台检查默认模板，页面已离开时不再触发导航。</summary>
+    private async Task NewAsync()
     {
         string defaultTemplate = Path.Combine(PathManager.Inst.TemplatesPath, "default.ustx");
-        Navigator.Navigate(File.Exists(defaultTemplate)
-            ? new EditorViewModel(Navigator,
-                new ProjectOpenOptions(defaultTemplate, ProjectOpenKind.Template))
-            : new EditorViewModel(Navigator));
+        bool exists = await Task.Run(() => File.Exists(defaultTemplate));
+        if (Navigator.CurrentViewModel != this) return;
+        await Navigator.OpenProjectAsync(this, exists
+            ? new(defaultTemplate, ProjectOpenKind.Template)
+            : new());
     }
 
     public async Task OpenTemplatesAsync()
@@ -122,8 +115,7 @@ public class HomeViewModel : NavigateViewModelBase
             string? path = await PopupService.Show<string>(new ProjectTemplatesPopup(), new ProjectTemplatesViewModel());
             if (!string.IsNullOrEmpty(path) && Navigator.CurrentViewModel == this)
             {
-                Navigator.Navigate(new EditorViewModel(Navigator,
-                    new ProjectOpenOptions(path, ProjectOpenKind.Template)));
+                await Navigator.OpenProjectAsync(this, new(path, ProjectOpenKind.Template));
             }
         }
         catch (Exception exception)
@@ -132,7 +124,7 @@ public class HomeViewModel : NavigateViewModelBase
         }
     }
 
-    private async void Open()
+    private async Task OpenAsync()
     {
         try
         {
@@ -143,7 +135,7 @@ public class HomeViewModel : NavigateViewModelBase
                 return;
             }
 
-            Navigator.Navigate(new EditorViewModel(Navigator, new ProjectOpenOptions(path)));
+            await Navigator.OpenProjectAsync(this, new(path));
         }
         catch (Exception e)
         {
@@ -161,16 +153,19 @@ public class HomeViewModel : NavigateViewModelBase
         Navigator.Navigate(new OptionsViewModel(Navigator));
     }
 
-    private void OpenRecovery()
+    private async Task OpenRecoveryAsync()
     {
         if (string.IsNullOrEmpty(RecoveryPath)) return;
-        RecoveryBannerDismissed = true;
-        RecoveryBannerHeight = 0;
-        Navigator.Navigate(new EditorViewModel(Navigator, new ProjectOpenOptions(RecoveryPath, ProjectOpenKind.Recovery)));
+        if (await Navigator.OpenProjectAsync(this, new(RecoveryPath, ProjectOpenKind.Recovery)))
+        {
+            RecoveryBannerDismissed = true;
+            RecoveryBannerHeight = 0;
+        }
     }
 
     private void DismissRecovery()
     {
+        Services.Projects.ProjectSaveCoordinator.Inst.DismissRecovery();
         RecoveryBannerDismissed = true;
         RecoveryBannerHeight = 0;
         Preferences.Default.RecoveryPath = string.Empty;
@@ -188,7 +183,9 @@ public class HomeViewModel : NavigateViewModelBase
         RecoveryBannerDismissed = false;
 
         string recPath = Preferences.Default.RecoveryPath;
-        if (!string.IsNullOrWhiteSpace(recPath) && File.Exists(recPath))
+        bool recoveryExists = !string.IsNullOrWhiteSpace(recPath) && await Task.Run(() => File.Exists(recPath));
+        if (Navigator.CurrentViewModel != this) return;
+        if (recoveryExists)
         {
             RecoveryPath = recPath;
             HasRecovery = true;

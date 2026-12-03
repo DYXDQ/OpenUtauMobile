@@ -113,7 +113,7 @@ namespace OpenUtauMobile.DesktopUI.Views
             AddHandler(DragDrop.DropEvent, OnDrop);
             UpdateNavigation();
         }
-        private bool Ready => !_fileAction && !PianoRollViewModel.IsBatchEditRunning && _main.CurrentViewModel is not (SplashScreenViewModel or ClassicSingerSetupViewModel { IsInstalling: true }) && !_pages.IsUtilityModalOpen && !_dialogHost.IsOpen && _main.ActiveEditor is not { IsLoadingProject: true };
+        private bool Ready => !_fileAction && !PianoRollViewModel.IsBatchEditRunning && _main.CurrentViewModel is not (SplashScreenViewModel or ISingerInstallationPage { IsBusy: true }) && !_pages.IsUtilityModalOpen && !_dialogHost.IsOpen && _main.ActiveEditor is not { IsLoadingProject: true };
         public void CancelInput() => _pages.Workspace?.CancelInput();
         private void OnWindowActivated(object? sender, EventArgs e) => _pages.InitializeWindowProviders();
         public bool PrepareFileAction() => _pages.Workspace?.PrepareFileAction() != false;
@@ -138,6 +138,14 @@ namespace OpenUtauMobile.DesktopUI.Views
             item.ToggleType = MenuItemToggleType.CheckBox;
             _panelChecks.Add(() => item.IsChecked = _pages.Workspace is { } workspace && visible(workspace));
             item.PointerEntered += (_, _) => item.IsChecked = _pages.Workspace is { } workspace && visible(workspace);
+            return item;
+        }
+        /// <summary>带勾选状态的菜单项，展开菜单时同步当前值。</summary>
+        private MenuItem CheckItem(string key, Action toggle, Func<bool> isChecked, Func<bool>? available = null)
+        {
+            MenuItem item = Item(key, toggle, available);
+            item.ToggleType = MenuItemToggleType.CheckBox;
+            _panelChecks.Add(() => item.IsChecked = isChecked());
             return item;
         }
         private Task EditorAction(EditorMoreAction action) => _main.ActiveEditor?.ExecuteEditorActionAsync(action) ?? Task.CompletedTask;
@@ -197,10 +205,18 @@ namespace OpenUtauMobile.DesktopUI.Views
                     Item("Mixer.Title", () => _pages.Workspace?.ToggleMixer(), () => HasEditor), Item("Desktop.ResetLayout", () => _pages.Workspace?.ResetLayout(), () => HasEditor)),
                 Menu("Desktop.Project", Item("TrackAdder.AddTrack", () => _main.ActiveEditor?.AddTrackCommand.Execute().Subscribe(), () => HasEditor),
                     Item("ExpressionGraph.Title", () => EditorAction(EditorMoreAction.ExpressionGraphs), () => HasEditor && _main.CurrentViewModel == _main.ActiveEditor),
-                    Item("EditorMore.SaveAsTemplate", () => EditorAction(EditorMoreAction.SaveAsTemplate), () => HasEditor)),
+                    Item("EditorMore.SaveAsTemplate", () => EditorAction(EditorMoreAction.SaveAsTemplate), () => HasEditor),
+                    // 复用移动端“更多”面板的设置逻辑：保存偏好后重新分句并预渲染。
+                    CheckItem("EditorMore.MergeNearbyPhrases", () => new EditorMoreViewModel().MergeNearbyPhrases = !Preferences.Default.DiffSingerMergeNearbyPhrases,
+                        () => Preferences.Default.DiffSingerMergeNearbyPhrases, () => HasEditor)),
                 Menu("Desktop.Transport", Item("Editor.PlayPause", () => _main.ActiveEditor?.PlayPauseCommand.Execute().Subscribe(), () => CommandAvailable(editor => editor.PlayPauseCommand), new KeyGesture(Key.Space)),
-                    Item("Editor.Stop", () => _main.ActiveEditor?.StopCommand.Execute().Subscribe(), () => CommandAvailable(editor => editor.StopCommand))),
+                    Item("Editor.Stop", () => _main.ActiveEditor?.StopCommand.Execute().Subscribe(), () => CommandAvailable(editor => editor.StopCommand)),
+                    CheckItem("Editor.Repeat", () => { if (_main.ActiveEditor is { } editor) editor.IsRepeatEnabled = !editor.IsRepeatEnabled; },
+                        () => _main.ActiveEditor?.IsRepeatEnabled == true, () => HasEditor),
+                    CheckItem("Editor.Metronome", () => { if (_main.ActiveEditor is { } editor) editor.IsMetronomeEnabled = !editor.IsMetronomeEnabled; },
+                        () => _main.ActiveEditor?.IsMetronomeEnabled == true, () => HasEditor)),
                 Menu("Desktop.Tools", Item("SingerManagement.Title", () => Show(new SingerManagementViewModel(_main))), Item("Desktop.Tools", () => Show(new DesktopToolsViewModel(_main))),
+                    Item("PluginManager.Title", () => Show(new PluginManagerViewModel(_main))),
                     Item("DependencyManager.Title", () => Show(new DependencyManagerViewModel(_main))), Item("Settings.Title", () => Show(new SettingsViewModel(_main)))),
                 Menu("Desktop.Help", Item("About.Title", () => Show(new AboutViewModel(_main))), Item("ExportLogs.Title", () => Show(new ExportLogsViewModel(_main))))
             };
@@ -249,8 +265,7 @@ namespace OpenUtauMobile.DesktopUI.Views
         });
         private Task CloseProjectAsync() => RunFileAsync(async () =>
         {
-            if (_main.ActiveEditor is not { } editor || !await _main.ConfirmCloseAsync()) return;
-            await _main.CloseDesktopProjectAsync(editor);
+            if (_main.ActiveEditor is { } editor) await _main.CloseProjectAsync(editor);
         });
         private async void OnShellKeyDown(object? sender, KeyEventArgs e)
         {
@@ -266,7 +281,7 @@ namespace OpenUtauMobile.DesktopUI.Views
             await RunAsync(action);
         }
         private static bool Supported(string path) => TrackImportService.FilePatterns.Any(p => Path.GetExtension(path).Equals(p[1..], StringComparison.OrdinalIgnoreCase)) || IsAudio(path) || IsArchive(path) || IsTool(path);
-        private static bool IsArchive(string path) => new[] { ".zip", ".rar", ".uar" }.Contains(Path.GetExtension(path).ToLowerInvariant());
+        private static bool IsArchive(string path) => SingerManagementViewModel.IsInstallPackagePath(path);
         private static bool IsTool(string path) => new[] { ".exe", ".bat", ".sh" }.Contains(Path.GetExtension(path).ToLowerInvariant()) || !OperatingSystem.IsWindows() && Path.GetExtension(path).Length == 0 && DesktopToolsService.IsExecutable(path);
         private static bool IsAudio(string path) => new[] { ".wav", ".mp3", ".flac", ".ogg", ".aac", ".aiff", ".aif", ".aifc" }.Contains(Path.GetExtension(path).ToLowerInvariant());
         private void OnDragOver(object? sender, DragEventArgs e)
@@ -295,7 +310,8 @@ namespace OpenUtauMobile.DesktopUI.Views
             string? archive = paths.FirstOrDefault(IsArchive);
             if (archive != null)
             {
-                Show(new ClassicSingerSetupViewModel(_main) { ArchiveFilePath = archive });
+                using SingerManagementViewModel installers = new(_main);
+                await installers.ChooseInstallerAsync(archive);
                 return;
             }
             string? tool = paths.FirstOrDefault(IsTool);

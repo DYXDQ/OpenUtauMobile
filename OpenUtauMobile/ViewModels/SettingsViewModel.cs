@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reactive;
@@ -13,6 +14,7 @@ using Avalonia.Styling;
 using Avalonia.Threading;
 using OpenUtau.Audio;
 using OpenUtau.Core;
+using OpenUtau.Core.Ustx;
 using OpenUtau.Core.Util;
 using OpenUtauMobile.Audio;
 using OpenUtauMobile.Controls;
@@ -34,7 +36,7 @@ public enum SettingsCategory
     EditAndBehaviour,
     RenderAndPerformance,
     FileAndStorage,
-    AppearanceAndLanguage
+    AppearanceAndLanguage,
 }
 
 /// <summary>
@@ -254,7 +256,7 @@ public class ThemeSeedPresetOption
     }
 }
 
-public class SettingsViewModel : NavigateViewModelBase, IDisposable
+public partial class SettingsViewModel : NavigateViewModelBase, IDisposable
 {
     // ── 导航命令 ───────────────────────────────────────────────────
     public ReactiveCommand<Unit, Unit> BackCommand { get; }
@@ -294,6 +296,24 @@ public class SettingsViewModel : NavigateViewModelBase, IDisposable
     /// <summary>当前选中的语言选项。</summary>
     [Reactive]
     public LanguageOption? SelectedLanguageOption { get; set; }
+
+    /// <summary>歌手原名和可选译名的语言。</summary>
+    public IReadOnlyList<LanguageOption> SingerNameLanguages { get; private set; } = [];
+
+    /// <summary>当前歌手名称显示语言。</summary>
+    [Reactive] public LanguageOption? SelectedSingerNameLanguage { get; set; }
+
+    private static readonly Preferences.SerializablePreferences DefaultSettings = new();
+
+    /// <summary>节拍器滑块双击时恢复的默认值。</summary>
+    public static double DefaultMetronomeVolume => DefaultSettings.MetronomeVolume;
+    public static double DefaultMetronomeHighFrequency => DefaultSettings.MetronomeHighFrequency;
+    public static double DefaultMetronomeLowFrequency => DefaultSettings.MetronomeLowFrequency;
+
+    /// <summary>节拍器的音量百分比及强拍、弱拍频率。</summary>
+    [Reactive] public int MetronomeVolume { get; set; }
+    [Reactive] public int MetronomeHighFrequency { get; set; }
+    [Reactive] public int MetronomeLowFrequency { get; set; }
 
     // ── Appearance ───────────────────────────────────────────────────
     /// <summary>可选主题列表，Light / Dark / Follow System。</summary>
@@ -510,9 +530,19 @@ public class SettingsViewModel : NavigateViewModelBase, IDisposable
     [Reactive]
     public StopButtonBehaviorOption? SelectedStopButtonBehavior { get; set; }
 
-    /// <summary>回放刷新率（1-60）。</summary>
+    /// <summary>回放刷新率档位，低帧率逐帧调整，高帧率使用常见刷新率。</summary>
+    private static readonly int[] PlaybackRefreshRates = [.. Enumerable.Range(1, 30), 40, 50, 60, 90, 120];
+
+    /// <summary>回放刷新率滑块的最大档位索引。</summary>
+    public int PlaybackRefreshRateMaximumStep => PlaybackRefreshRates.Length - 1;
+
+    /// <summary>当前选中的回放刷新率档位索引。</summary>
     [Reactive]
-    public int PlaybackRefreshRate { get; set; }
+    public int PlaybackRefreshRateStep { get; set; }
+
+    /// <summary>当前档位对应的实际回放刷新率。</summary>
+    [Reactive]
+    public int PlaybackRefreshRate { get; private set; }
 
     /// <summary>是否显示立绘。</summary>
     [Reactive]
@@ -529,6 +559,28 @@ public class SettingsViewModel : NavigateViewModelBase, IDisposable
     /// <summary>是否显示音高画笔命中区域。</summary>
     [Reactive]
     public bool ShowPitchPenHitArea { get; set; }
+
+    /// <summary>是否显示其它轨道的背景音符。</summary>
+    [Reactive]
+    public bool ShowGhostNotes { get; set; }
+
+    /// <summary>单击空白处是否先显示新音符占位框。</summary>
+    [Reactive]
+    public bool NoteCreationPreview { get; set; }
+
+    /// <summary>音符圆角半径（像素）。</summary>
+    [Reactive]
+    public int NoteCornerRadius { get; set; }
+
+    /// <summary>音符上下间距（像素）。</summary>
+    [Reactive]
+    public int NoteVerticalInset { get; set; }
+
+    /// <summary>音符间距滑块的上限。</summary>
+    public const double NoteVerticalInsetSliderMaximum = PianoRollViewModel.NoteVerticalInsetMaximum;
+
+    /// <summary>音符圆角滑块的上限。</summary>
+    public const double NoteCornerRadiusSliderMaximum = PianoRollViewModel.NoteCornerRadiusMaximum;
 
     /// <summary>扩展音符命中范围前后增加的 Tick 数。</summary>
     [Reactive]
@@ -554,6 +606,11 @@ public class SettingsViewModel : NavigateViewModelBase, IDisposable
     [Reactive]
     public bool AutoSaveEnabled { get; set; }
 
+    /// <summary>最近打开记录中允许添加的导入文件格式。</summary>
+    [Reactive] public bool RememberMid { get; set; }
+    [Reactive] public bool RememberUst { get; set; }
+    [Reactive] public bool RememberVsqx { get; set; }
+
     // ── Render & Performance ────────────────────────────────────────
     /// <summary>是否显示全局性能监视悬浮层。</summary>
     [Reactive]
@@ -571,9 +628,34 @@ public class SettingsViewModel : NavigateViewModelBase, IDisposable
     [Reactive]
     public int DiffSingerStepsPitch { get; set; }
 
+    /// <summary>DiffSinger 渲染深度百分比。</summary>
+    [Reactive] public double DiffSingerDepthPercent { get; set; }
+
+    /// <summary>DiffSinger 张量缓存、局部音高补丁和语言前缀显示偏好。</summary>
+    [Reactive] public bool DiffSingerTensorCache { get; set; }
+    [Reactive] public bool DiffSingerVarianceLocalPitchPatch { get; set; }
+    [Reactive] public bool DiffSingerLangCodeHide { get; set; }
+
+    /// <summary>乐句合并间隔秒数，零表示自动。</summary>
+    [Reactive] public double MergePhrasesSec { get; set; }
+
+    /// <summary>乐句合并间隔的本地化读数。</summary>
+    public string MergePhrasesIntervalText => MergePhrasesSec == 0
+        ? L.S("Settings.Render.MergePhrases.Auto")
+        : string.Format(CultureInfo.CurrentCulture, "{0:0.#} s", MergePhrasesSec);
+
     /// <summary>是否启用预渲染。</summary>
     [Reactive]
     public bool PreRenderEnabled { get; set; }
+
+    /// <summary>渲染时是否跳过静音轨道。</summary>
+    [Reactive] public bool SkipRenderingMutedTracks { get; set; }
+
+    /// <summary>在编曲分片内显示乐句渲染进度。</summary>
+    [Reactive] public bool RenderStatusInTrackBar { get; set; }
+
+    /// <summary>歌手不可用时用正弦音播放旋律。</summary>
+    [Reactive] public bool PlaySineWhenNoSinger { get; set; }
 
     /// <summary>预渲染线程数。</summary>
     [Reactive]
@@ -615,6 +697,9 @@ public class SettingsViewModel : NavigateViewModelBase, IDisposable
     /// <summary>当前选中的音频设备选项。</summary>
     [Reactive]
     public AudioDeviceOption? SelectedAudioDevice { get; set; }
+
+    /// <summary>当前平台是否通过系统控件管理音频输出路由。</summary>
+    public bool UsesSystemAudioRoutePicker => ServiceHub.AudioDevicePickerFactory != null;
 
     /// <summary>刷新音频设备列表命令。</summary>
     [Reactive]
@@ -849,6 +934,7 @@ public class SettingsViewModel : NavigateViewModelBase, IDisposable
                 GraphicsBackendSettings.RefreshLocalization();
                 Preferences.Default.Language = opt.Code;
                 Preferences.Save();
+                this.RaisePropertyChanged(nameof(MergePhrasesIntervalText));
             })
             .DisposeWith(_disposables);
     }
@@ -856,6 +942,13 @@ public class SettingsViewModel : NavigateViewModelBase, IDisposable
     /// <summary>初始化文件与存储设置及变更订阅。</summary>
     private void InitializeStorageSettings()
     {
+        RememberMid = Preferences.Default.RememberMid;
+        RememberUst = Preferences.Default.RememberUst;
+        RememberVsqx = Preferences.Default.RememberVsqx;
+        SaveSetting(this.WhenAnyValue(x => x.RememberMid), value => Preferences.Default.RememberMid = value);
+        SaveSetting(this.WhenAnyValue(x => x.RememberUst), value => Preferences.Default.RememberUst = value);
+        SaveSetting(this.WhenAnyValue(x => x.RememberVsqx), value => Preferences.Default.RememberVsqx = value);
+
         // ── 额外歌手路径初始化 ──────────────────────────────────────
         AdditionalSingerPath = Preferences.Default.AdditionalSingerPath;
         AdditionalSingerPathEnabled = !string.IsNullOrEmpty(AdditionalSingerPath);
@@ -907,6 +1000,10 @@ public class SettingsViewModel : NavigateViewModelBase, IDisposable
                     Directory.CreateDirectory(PathManager.Inst.CachePath);
                     PathManager.Inst.ClearCache();
                 });
+                foreach (UVoicePart part in DocManager.Inst.Project.parts.OfType<UVoicePart>())
+                {
+                    DocManager.Inst.ExecuteCmd(new PhraseRenderStateNotification(part, part.position, part.End, false));
+                }
             }
             finally
             {
@@ -1011,6 +1108,13 @@ public class SettingsViewModel : NavigateViewModelBase, IDisposable
     /// <summary>初始化播放行为设置及变更订阅。</summary>
     private void InitializePlaybackSettings()
     {
+        MetronomeVolume = Preferences.Default.MetronomeVolume;
+        MetronomeHighFrequency = Preferences.Default.MetronomeHighFrequency;
+        MetronomeLowFrequency = Preferences.Default.MetronomeLowFrequency;
+        SaveSetting(this.WhenAnyValue(x => x.MetronomeVolume), value => Preferences.Default.MetronomeVolume = value);
+        SaveSetting(this.WhenAnyValue(x => x.MetronomeHighFrequency), value => Preferences.Default.MetronomeHighFrequency = value);
+        SaveSetting(this.WhenAnyValue(x => x.MetronomeLowFrequency), value => Preferences.Default.MetronomeLowFrequency = value);
+
         // 走带自动翻页行为初始化
         int autoScrollVal = Preferences.Default.PlaybackAutoScroll;
         SelectedAutoScrollBehavior = AvailableAutoScrollBehaviors.FirstOrDefault(b => b.Value == autoScrollVal)
@@ -1066,6 +1170,26 @@ public class SettingsViewModel : NavigateViewModelBase, IDisposable
     /// <summary>初始化编辑行为设置及变更订阅。</summary>
     private void InitializeEditingSettings()
     {
+        string savedSingerLanguage = Preferences.Default.SortingOrder ?? Preferences.Default.Language;
+        string[] regionalSingerLanguages = ["zh-CN", "zh-TW", "en-US", "ja-JP", "ko-KR", "ru-RU", "uk-UA"];
+        Dictionary<string, string> cultureNames = CultureInfo.GetCultures(CultureTypes.AllCultures)
+            .ToDictionary(culture => culture.Name, culture => culture.NativeName, StringComparer.OrdinalIgnoreCase);
+        SingerNameLanguages =
+        [
+            new LanguageOption(string.Empty, L.S("Settings.Edit.SingerNameLanguage.Original")),
+            .. regionalSingerLanguages.Concat(LocalizationManager.AvailableLanguages.Select(language => language.Code))
+                .Concat(SingerManager.Inst.Singers.Values.SelectMany(singer => singer.LocalizedNames?.Keys.AsEnumerable() ?? []))
+                .Append(savedSingerLanguage)
+                .Where(code => !string.IsNullOrEmpty(code) && code != LocalizationManager.FollowSystemLanguageCode)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Select(code => new LanguageOption(code, cultureNames.GetValueOrDefault(code, code))),
+        ];
+        SelectedSingerNameLanguage = SingerNameLanguages.FirstOrDefault(option =>
+            string.Equals(option.Code, savedSingerLanguage, StringComparison.OrdinalIgnoreCase)) ?? SingerNameLanguages[0];
+        SaveSetting(this.WhenAnyValue(x => x.SelectedSingerNameLanguage)
+            .WhereNotNull().DistinctUntilChanged(option => option.Code),
+            value => Preferences.Default.SortingOrder = value.Code);
+
         // Android 显示行为
         int fullscreenModeValue = Preferences.Default.AndroidFullscreenMode;
         AndroidFullscreenMode fullscreenMode = fullscreenModeValue is >= 0 and <= 2
@@ -1109,11 +1233,18 @@ public class SettingsViewModel : NavigateViewModelBase, IDisposable
             .DisposeWith(_disposables);
 
         // 编辑与行为：回放刷新率 / 立绘开关 / 撤销上限 / 音高线拖拽
-        PlaybackRefreshRate = Math.Clamp((int)Math.Round(Preferences.Default.PlaybackRefreshRate), 1, 60);
+        PlaybackRefreshRate = PlaybackRefreshRates.MinBy(rate => Math.Abs(rate - Preferences.Default.PlaybackRefreshRate));
+        PlaybackRefreshRateStep = Array.IndexOf(PlaybackRefreshRates, PlaybackRefreshRate);
         ShowPortraitEnabled = Preferences.Default.ShowPortrait;
         UndoLimit = Math.Clamp(Preferences.Default.UndoLimit, 10, 100);
         PitchPenCanvasDragEnabled = Preferences.Default.PitchPenCanvasDragEnabled;
         ShowPitchPenHitArea = Preferences.Default.ShowPitchPenHitArea;
+        ShowGhostNotes = Preferences.Default.PianoRollShowGhostNotes;
+        NoteCreationPreview = Preferences.Default.PianoRollNoteCreationPreview ?? ServiceHub.DesktopWindowFactory == null;
+        NoteVerticalInset = Math.Clamp(Preferences.Default.PianoRollNoteVerticalInset
+            ?? PianoRollViewModel.DefaultNoteVerticalInset(ServiceHub.DesktopWindowFactory != null), 0, PianoRollViewModel.NoteVerticalInsetMaximum);
+        NoteCornerRadius = Math.Clamp(Preferences.Default.PianoRollNoteCornerRadius
+            ?? PianoRollViewModel.DefaultNoteCornerRadius(ServiceHub.DesktopWindowFactory != null), 0, PianoRollViewModel.NoteCornerRadiusMaximum);
         MagnifierMagnificationFactor = MagnifierSettings.Normalize(Preferences.Default.MagnifierMagnificationFactor);
         MagnifierSliderValue = MagnifierSettings.Snap(MagnifierMagnificationFactor);
         this.WhenAnyValue(x => x.MagnifierSliderValue)
@@ -1141,18 +1272,19 @@ public class SettingsViewModel : NavigateViewModelBase, IDisposable
             Preferences.SerializablePreferences.PitchPenNoteHitToneExtensionMinimum,
             Preferences.SerializablePreferences.PitchPenNoteHitToneExtensionMaximum);
 
-        this.WhenAnyValue(x => x.PlaybackRefreshRate)
+        this.WhenAnyValue(x => x.PlaybackRefreshRateStep)
             .Skip(1)
             .Subscribe(value =>
             {
-                int clamped = Math.Clamp(value, 1, 60);
+                int clamped = Math.Clamp(value, 0, PlaybackRefreshRateMaximumStep);
                 if (clamped != value)
                 {
-                    PlaybackRefreshRate = clamped;
+                    PlaybackRefreshRateStep = clamped;
                     return;
                 }
 
-                Preferences.Default.PlaybackRefreshRate = clamped;
+                PlaybackRefreshRate = PlaybackRefreshRates[clamped];
+                Preferences.Default.PlaybackRefreshRate = PlaybackRefreshRate;
                 Preferences.Save();
             })
             .DisposeWith(_disposables);
@@ -1198,6 +1330,49 @@ public class SettingsViewModel : NavigateViewModelBase, IDisposable
                 Preferences.Default.ShowPitchPenHitArea = enabled;
                 Preferences.Save();
                 MessageBus.Current.SendMessage(new PitchPenHitAreaHintChangedEvent());
+            })
+            .DisposeWith(_disposables);
+
+        this.WhenAnyValue(x => x.ShowGhostNotes)
+            .Skip(1)
+            .Subscribe(enabled =>
+            {
+                Preferences.Default.PianoRollShowGhostNotes = enabled;
+                Preferences.Save();
+                MessageBus.Current.SendMessage(new GhostNotesVisibilityChangedEvent());
+            })
+            .DisposeWith(_disposables);
+
+        this.WhenAnyValue(x => x.NoteCreationPreview)
+            .Skip(1)
+            .Subscribe(enabled =>
+            {
+                Preferences.Default.PianoRollNoteCreationPreview = enabled;
+                Preferences.Save();
+            })
+            .DisposeWith(_disposables);
+
+        this.WhenAnyValue(x => x.NoteVerticalInset)
+            .Skip(1)
+            .Subscribe(value =>
+            {
+                int clamped = Math.Clamp(value, 0, PianoRollViewModel.NoteVerticalInsetMaximum);
+                if (clamped != value) { NoteVerticalInset = clamped; return; }
+                Preferences.Default.PianoRollNoteVerticalInset = clamped;
+                Preferences.Save();
+                MessageBus.Current.SendMessage(new NoteAppearanceChangedEvent());
+            })
+            .DisposeWith(_disposables);
+
+        this.WhenAnyValue(x => x.NoteCornerRadius)
+            .Skip(1)
+            .Subscribe(value =>
+            {
+                int clamped = Math.Clamp(value, 0, PianoRollViewModel.NoteCornerRadiusMaximum);
+                if (clamped != value) { NoteCornerRadius = clamped; return; }
+                Preferences.Default.PianoRollNoteCornerRadius = clamped;
+                Preferences.Save();
+                MessageBus.Current.SendMessage(new NoteAppearanceChangedEvent());
             })
             .DisposeWith(_disposables);
 
@@ -1277,8 +1452,38 @@ public class SettingsViewModel : NavigateViewModelBase, IDisposable
         DiffSingerSteps = Preferences.Default.DiffSingerSteps;
         DiffSingerStepsVariance = Preferences.Default.DiffSingerStepsVariance;
         DiffSingerStepsPitch = Preferences.Default.DiffSingerStepsPitch;
+        DiffSingerDepthPercent = Preferences.Default.DiffSingerDepth * 100;
+        DiffSingerTensorCache = Preferences.Default.DiffSingerTensorCache;
+        DiffSingerVarianceLocalPitchPatch = Preferences.Default.DiffSingerVarianceLocalPitchPatch;
+        DiffSingerLangCodeHide = Preferences.Default.DiffSingerLangCodeHide;
+        MergePhrasesSec = Preferences.Default.MergePhrasesSec;
+        SkipRenderingMutedTracks = Preferences.Default.SkipRenderingMutedTracks;
         PreRenderEnabled = Preferences.Default.PreRender;
+        RenderStatusInTrackBar = Preferences.Default.RenderStatusInTrackBar;
+        PlaySineWhenNoSinger = Preferences.Default.PlaySineWhenNoSinger;
         NumRenderThreads = Preferences.Default.NumRenderThreads;
+
+        SaveSetting(this.WhenAnyValue(x => x.DiffSingerDepthPercent),
+            value => Preferences.Default.DiffSingerDepth = value / 100);
+        SaveSetting(this.WhenAnyValue(x => x.DiffSingerTensorCache),
+            value => Preferences.Default.DiffSingerTensorCache = value);
+        SaveSetting(this.WhenAnyValue(x => x.DiffSingerVarianceLocalPitchPatch),
+            value => Preferences.Default.DiffSingerVarianceLocalPitchPatch = value);
+        SaveSetting(this.WhenAnyValue(x => x.DiffSingerLangCodeHide),
+            value => Preferences.Default.DiffSingerLangCodeHide = value);
+        SaveSetting(this.WhenAnyValue(x => x.SkipRenderingMutedTracks),
+            value => Preferences.Default.SkipRenderingMutedTracks = value);
+        this.WhenAnyValue(x => x.MergePhrasesSec)
+            .Skip(1)
+            .Subscribe(value =>
+            {
+                Preferences.Default.MergePhrasesSec = (float)value;
+                Preferences.Save();
+                this.RaisePropertyChanged(nameof(MergePhrasesIntervalText));
+                DocManager.Inst.ExecuteCmd(new ValidateProjectNotification());
+                DocManager.Inst.ExecuteCmd(new PreRenderNotification());
+            })
+            .DisposeWith(_disposables);
 
         this.WhenAnyValue(x => x.PerformanceMonitorEnabled)
             .Skip(1)
@@ -1323,6 +1528,24 @@ public class SettingsViewModel : NavigateViewModelBase, IDisposable
             {
                 Preferences.Default.PreRender = value;
                 Preferences.Save();
+            })
+            .DisposeWith(_disposables);
+        this.WhenAnyValue(x => x.RenderStatusInTrackBar)
+            .Skip(1)
+            .Subscribe(value =>
+            {
+                Preferences.Default.RenderStatusInTrackBar = value;
+                Preferences.Save();
+            })
+            .DisposeWith(_disposables);
+        this.WhenAnyValue(x => x.PlaySineWhenNoSinger)
+            .Skip(1)
+            .Subscribe(value =>
+            {
+                Preferences.Default.PlaySineWhenNoSinger = value;
+                Preferences.Save();
+                DocManager.Inst.ExecuteCmd(new ValidateProjectNotification());
+                DocManager.Inst.ExecuteCmd(new PreRenderNotification());
             })
             .DisposeWith(_disposables);
         this.WhenAnyValue(x => x.NumRenderThreads)
@@ -1388,7 +1611,7 @@ public class SettingsViewModel : NavigateViewModelBase, IDisposable
             .DisposeWith(_disposables);
 
         // 初始化音频设备列表
-        AvailableAudioDevices = new List<AudioDeviceOption> { new(null, L.S("Settings.Audio.DefaultDevice")) };
+        AvailableAudioDevices = [new(null, L.S("Settings.Audio.DefaultDevice"))];
         SelectedAudioDevice = AvailableAudioDevices[0];
         RefreshAudioDevicesCommand = ReactiveCommand.CreateFromTask(RefreshAudioDevicesAsync);
 
@@ -1525,7 +1748,7 @@ public class SettingsViewModel : NavigateViewModelBase, IDisposable
 
     private static bool SupportsOnnxDeviceSelection(string runner)
     {
-        return runner is "DirectML" or "CUDA";
+        return runner is "DirectML" or "CUDA" or "WebGPU";
     }
 
     /// <summary>
@@ -1536,7 +1759,21 @@ public class SettingsViewModel : NavigateViewModelBase, IDisposable
         List<AudioBackendOption> backends = [new("", L.S("Settings.Audio.AutoSelect"))];
 
         // 根据平台添加可用后端
-        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+        if (OperatingSystem.IsBrowser())
+        {
+            backends.Add(new AudioBackendOption("WebAudio", "Web Audio"));
+        }
+        else if (OperatingSystem.IsIOS())
+        {
+            backends.Add(new AudioBackendOption("AVAudioEngine", "AVAudioEngine"));
+            backends.Add(new AudioBackendOption("MiniAudio", "MiniAudio"));
+        }
+        else if (OperatingSystem.IsAndroid())
+        {
+            backends.Add(new AudioBackendOption("AudioTrack", "AudioTrack"));
+            backends.Add(new AudioBackendOption("MiniAudio", "MiniAudio"));
+        }
+        else if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
         {
             backends.Add(new AudioBackendOption("MiniAudio", "MiniAudio"));
             backends.Add(new AudioBackendOption("NAudio", "NAudio"));
@@ -1546,16 +1783,6 @@ public class SettingsViewModel : NavigateViewModelBase, IDisposable
         {
             backends.Add(new AudioBackendOption("MiniAudio", "MiniAudio"));
         }
-        else if (OperatingSystem.IsAndroid())
-        {
-            backends.Add(new AudioBackendOption("AudioTrack", "AudioTrack"));
-            backends.Add(new AudioBackendOption("MiniAudio", "MiniAudio"));
-        }
-        else if (OperatingSystem.IsIOS())
-        {
-            backends.Add(new AudioBackendOption("AVAudioEngine", "AVAudioEngine"));
-        }
-        // Browser 目前只支持 Dummy
 
         backends.Add(new AudioBackendOption("Dummy", L.S("Settings.Audio.Dummy")));
         return backends;
@@ -1564,7 +1791,7 @@ public class SettingsViewModel : NavigateViewModelBase, IDisposable
     /// <summary>
     /// 刷新音频设备列表（异步）。
     /// </summary>
-    private async Task RefreshAudioDevicesAsync()
+    public async Task RefreshAudioDevicesAsync()
     {
         if (disposed || IsRefreshingDevices) return;
         IsRefreshingDevices = true;
@@ -1577,7 +1804,8 @@ public class SettingsViewModel : NavigateViewModelBase, IDisposable
                 List<AudioDeviceOption> list = [new(null, L.S("Settings.Audio.DefaultDevice"))];
 
                 IAudioOutput audioOutput = PlaybackManager.Inst.AudioOutput;
-                List<AudioOutputDevice> outputDevices = audioOutput.GetOutputDevices();
+                List<AudioOutputDevice> outputDevices = ServiceHub.GetSystemAudioOutputDevices?.Invoke()
+                    ?? audioOutput.GetOutputDevices();
                 foreach (AudioOutputDevice device in outputDevices)
                 {
                     list.Add(new AudioDeviceOption(device,
@@ -1597,8 +1825,10 @@ public class SettingsViewModel : NavigateViewModelBase, IDisposable
                 {
                     AvailableAudioDevices = devices;
                     // 恢复显示值时不切换设备，也不回写偏好。
-                    SelectedAudioDevice = devices.FirstOrDefault(device =>
-                        device.Device?.name == Preferences.Default.PlaybackDevice) ?? devices[0];
+                    SelectedAudioDevice = UsesSystemAudioRoutePicker
+                        ? devices.FirstOrDefault(device => device.Device != null) ?? devices[0]
+                        : devices.FirstOrDefault(device =>
+                            device.Device?.name == Preferences.Default.PlaybackDevice) ?? devices[0];
                 }
                 finally
                 {
@@ -1654,6 +1884,16 @@ public class SettingsViewModel : NavigateViewModelBase, IDisposable
         {
             _ = RefreshCacheSizeAsync();
         }
+    }
+
+    /// <summary>将设置变更写回偏好，跳过初始值。</summary>
+    private void SaveSetting<T>(IObservable<T> changes, Action<T> update)
+    {
+        changes.Skip(1).Subscribe(value =>
+        {
+            update(value);
+            Preferences.Save();
+        }).DisposeWith(_disposables);
     }
 
     public void Dispose()

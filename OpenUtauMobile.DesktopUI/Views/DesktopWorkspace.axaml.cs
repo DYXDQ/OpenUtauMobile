@@ -23,8 +23,10 @@ using OpenUtau.Core.Render;
 using OpenUtau.Core.Ustx;
 using OpenUtauMobile.Services.Dialogs;
 using OpenUtauMobile.Controls;
+using OpenUtauMobile.Helpers;
 using OpenUtauMobile.DesktopUI.Services;
 using OpenUtauMobile.Services.Editor;
+using OpenUtauMobile.Themes.OpenUtauMobile.Controls;
 using OpenUtauMobile.ViewModels;
 
 namespace OpenUtauMobile.DesktopUI.Views
@@ -77,9 +79,8 @@ namespace OpenUtauMobile.DesktopUI.Views
             DesktopResizeGrip parameterGrip = new();
             Piano.SetDesktopChrome(parameterGrip);
             parameterGrip.AddHandler(PointerReleasedEvent, (_, _) => SavePanels(), RoutingStrategies.Bubble, true);
-            UPart? contextPart = null;
-            Arrangement.PartsCanvas.ContextMenu = CreateContextMenu(false, () => contextPart);
-            TrackHeaderCanvas header = Arrangement.LayoutGrid.Children.OfType<TrackHeaderCanvas>().Single();
+            Arrangement.PartsCanvas.ContextMenu = CreateContextMenu(false);
+            TrackHeaderCanvas header = Arrangement.TrackHeader;
             UTrack? contextTrack = null;
             header.AddHandler(PointerPressedEvent, (_, e) =>
             {
@@ -97,8 +98,7 @@ namespace OpenUtauMobile.DesktopUI.Views
             Arrangement.PartsCanvas.AddHandler(PointerPressedEvent, (_, e) =>
             {
                 if (e.GetCurrentPoint(Arrangement.PartsCanvas).Properties.PointerUpdateKind != PointerUpdateKind.RightButtonPressed) return;
-                contextPart = _editor.HitTestPart(e.GetPosition(Arrangement.PartsCanvas));
-                if (contextPart is { } part && !_editor.SelectedParts.Contains(part))
+                if (_editor.HitTestPart(e.GetPosition(Arrangement.PartsCanvas)) is { } part && !_editor.SelectedParts.Contains(part))
                 { _editor.SelectedParts.Clear(); _editor.SelectedParts.Add(part); }
             }, RoutingStrategies.Tunnel);
             Piano.NotesCanvas.AddHandler(PointerPressedEvent, (_, e) =>
@@ -197,9 +197,46 @@ namespace OpenUtauMobile.DesktopUI.Views
             {
                 ToggleButton button = ModeButton(item.Item2, item.Item1 switch { PianoRollEditMode.Note => "Desktop.NoteTool", PianoRollEditMode.Anchor => "Desktop.TuningTool", _ => "PianoRoll.PitchPen" });
                 button.Click += (_, _) => { SetActiveArea(EditorInputController.EditArea.PianoRoll); _editor.PianoRollViewModel.EditMode = item.Item1; UpdateModes(); };
-                _pianoModes.Add((button, item.Item1)); piano.Children.Add(button);
+                _pianoModes.Add((button, item.Item1));
+                if (item.Item1 == PianoRollEditMode.PitchPen) piano.Children.Add(PitchPenWithTargetMenu(button));
+                else piano.Children.Add(button);
             }
             PianoTools.Content = piano;
+        }
+        /// <summary>音高笔按钮右侧附带下拉箭头，用于选择写入目标（跟随表情图 / PITD / PITO）。</summary>
+        private Control PitchPenWithTargetMenu(ToggleButton pen)
+        {
+            pen.CornerRadius = new CornerRadius(4, 0, 0, 4);
+            Button arrow = new()
+            {
+                Content = new PackIconPhosphorIcons { Kind = PackIconPhosphorIconsKind.CaretDown, Width = 10, Height = 10 },
+                Padding = new Thickness(3, 4), MinWidth = 0, MinHeight = 28, CornerRadius = new CornerRadius(0, 4, 4, 0),
+                VerticalAlignment = VerticalAlignment.Stretch,
+            };
+            ToolTip.SetTip(arrow, DesktopUi.Label("PianoRoll.PitchTarget.Title"));
+            arrow.Click += (_, _) =>
+            {
+                PianoRollViewModel vm = _editor.PianoRollViewModel;
+                ContextMenu menu = new()
+                {
+                    ItemsSource = new[] { (PitchEditTarget.Auto, "PianoRoll.PitchTarget.Option.Auto"), (PitchEditTarget.Deviation, "PianoRoll.PitchTarget.Option.Deviation"), (PitchEditTarget.Override, "PianoRoll.PitchTarget.Option.Override") }
+                        .Select(option =>
+                        {
+                            MenuItem item = new() { Header = L.S(option.Item2), ToggleType = MenuItemToggleType.CheckBox, IsChecked = vm.PitchTarget == option.Item1 };
+                            item.Click += (_, _) =>
+                            {
+                                // 选择目标时同时切到音高笔，避免目标改了却仍在其它工具。
+                                SetActiveArea(EditorInputController.EditArea.PianoRoll);
+                                vm.EditMode = PianoRollEditMode.PitchPen;
+                                vm.SetPitchTarget(option.Item1);
+                                UpdateModes();
+                            };
+                            return item;
+                        }).ToArray(),
+                };
+                menu.Open(arrow);
+            };
+            return new StackPanel { Orientation = Orientation.Horizontal, Spacing = 1, Children = { pen, arrow } };
         }
         private static ToggleButton ModeButton(PackIconPhosphorIconsKind icon, string key)
         {
@@ -328,25 +365,61 @@ namespace OpenUtauMobile.DesktopUI.Views
         {
             UpdateModes();
         }
-        private ContextMenu CreateContextMenu(bool piano, Func<UPart?>? targetPart = null)
+        private ContextMenu CreateContextMenu(bool piano)
         {
             ContextMenu menu = new();
-            menu.Opening += (_, _) =>
+            menu.Opening += (_, e) =>
             {
                 _input.CancelEditorInput();
+                // 移动端选区浮动工具栏的操作在桌面并入右键菜单，危险操作分隔后置于末尾。
+                IReadOnlyList<FloatingToolbarAction> selection = piano ? _editor.PianoRollViewModel.NoteToolbarActions : _editor.PartToolbarActions;
                 IReadOnlyList<ContextActionItem> actions = piano ? _editor.PianoRollViewModel.PianoRollContextActions : _editor.TrackContextActions;
-                List<MenuItem> items = actions.Where(action => action.Id != "batch-edits")
-                    .Select(action => new MenuItem { Header = action.Tip, Command = action.Command }).ToList();
+                List<Control> items = [];
+                string shapeAction = L.S("PianoRoll.Action.ControlPointShape");
+                if (piano && _editor.PianoRollViewModel.SelectedAnchors.Count > 0)
+                {
+                    // 锚点形状在桌面以子菜单直接列出，不再逐次循环切换。
+                    PianoRollViewModel vm = _editor.PianoRollViewModel;
+                    items.Add(new MenuItem
+                    {
+                        Header = shapeAction,
+                        Icon = new PackIconPhosphorIcons { Kind = PackIconPhosphorIconsKind.BezierCurve, Width = 16, Height = 16 },
+                        ItemsSource = new[] { PitchPointShape.io, PitchPointShape.l, PitchPointShape.i, PitchPointShape.o }.Select(shape =>
+                        {
+                            MenuItem shapeItem = new() { Header = PianoRollViewModel.PitchPointShapeLabel(shape), ToggleType = MenuItemToggleType.CheckBox, IsChecked = vm.SelectedPitchPointShape == shape };
+                            shapeItem.Click += (_, _) => vm.SetSelectedPitchPointShape(shape);
+                            return shapeItem;
+                        }).ToArray(),
+                    });
+                }
+                items.AddRange(selection.Where(action => !action.IsDanger && !(piano && action.Text == shapeAction)).Select(SelectionMenuItem));
+                items.AddRange(actions.Where(action => action.Id != "batch-edits" && selection.All(item => item.Text != action.Tip))
+                    .Select(action => new MenuItem
+                    {
+                        Header = action.Tip,
+                        Command = action.Command,
+                        Icon = piano && action.Label == null
+                            ? new PackIconPhosphorIcons { Kind = action.Icon, Width = 16, Height = 16 }
+                            : null,
+                    }));
                 if (actions.Any(action => action.Id == "batch-edits"))
                     items.Add(DesktopBatchEditMenu.Create(() => _editor.PianoRollViewModel, () => !_editor.IsLoadingProject));
-                UPart? target = targetPart?.Invoke();
-                int index = target != null && DocManager.Inst.Project.parts.Contains(target) ? target.trackNo : -1;
-                if (!piano && index >= 0 && index < DocManager.Inst.Project.tracks.Count && DocManager.Inst.Project.tracks[index].RendererSettings.renderer == Renderers.CLASSIC)
-                    items.AddRange(CreateClassicToolMenus(DocManager.Inst.Project.tracks[index]));
+                List<FloatingToolbarAction> danger = selection.Where(action => action.IsDanger).ToList();
+                if (danger.Count > 0 && items.Count > 0) items.Add(new Separator());
+                items.AddRange(danger.Select(SelectionMenuItem));
                 menu.ItemsSource = items;
+                if (items.Count == 0) e.Cancel = true;
             };
             return menu;
         }
+        /// <summary>将选区操作转换为带现有图标的桌面菜单项。</summary>
+        private static MenuItem SelectionMenuItem(FloatingToolbarAction action) => new()
+        {
+            Header = action.Text,
+            Command = action.Command,
+            CommandParameter = action.CommandParameter,
+            Icon = new PackIconPhosphorIcons { Kind = action.Icon, Width = 16, Height = 16 },
+        };
         private static MenuItem[] CreateClassicToolMenus(UTrack track)
         {
             return new[] { DesktopToolKind.Resampler, DesktopToolKind.Wavtool }.Select(kind =>

@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
     <PropertyGroup>
-        <TargetFramework>net10.0</TargetFramework>
+        <TargetFrameworks>net10.0;net10.0-windows</TargetFrameworks>
         <SatelliteResourceLanguages>none</SatelliteResourceLanguages>
         <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
         <DebugType>embedded</DebugType>
@@ -18,6 +18,7 @@
         <PackageReference Include="csharp-pinyin" Version="1.0.0"/>
         <PackageReference Include="FftFlat" Version="1.0.1"/>
         <PackageReference Include="Ignore" Version="0.1.50"/>
+        <PackageReference Include="Jint" Version="4.17.0"/>
         <PackageReference Include="K4os.Hash.xxHash" Version="1.0.8"/>
         <!-- 为了解决苹果问题 -->
         <PackageReference Include="Melanchall.DryWetMidi.Nativeless" Version="7.2.0" ExcludeAssets="native;build"/>
@@ -41,7 +42,6 @@
              Compile assets stay private: its root "Json" namespace would hide OpenUtau.Core.Json in referencing projects. -->
         <PackageReference Include="JsonSchema.Net" Version="8.0.0" PrivateAssets="compile;contentfiles;analyzers;build"/>
         <PackageReference Include="NetMQ" Version="4.0.1.13"/>
-        <PackageReference Include="Microsoft.ML.OnnxRuntime.Managed" Version="1.29.0"/>
     </ItemGroup>
 
     <ItemGroup>
@@ -83,17 +83,18 @@
             <Generator>ResXFileCodeGenerator</Generator>
             <LastGenOutput>VogenRes.Designer.cs</LastGenOutput>
         </EmbeddedResource>
+        <EmbeddedResource Include="Js\Template\*" LogicalName="Js.Template.%(Filename)%(Extension)"/>
     </ItemGroup>
-    <PropertyGroup Condition="'$([System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform($([System.Runtime.InteropServices.OSPlatform]::Windows)))' == 'true'">
-        <DefineConstants>WINDOWS</DefineConstants>
-    </PropertyGroup>
     <ItemGroup>
         <PackageReference Include="SDL3-CS" Version="3.4.14" />
-        <PackageReference Include="SDL3-CS.Linux" Version="3.4.14" />
-        <PackageReference Include="SDL3-CS.MacOS" Version="3.4.14" />
-        <PackageReference Include="SDL3-CS.Windows" Version="3.4.14" />
-        <PackageReference Include="System.Security.Cryptography.Xml" Version="10.0.11" />
-        <PackageReference Include="Tmds.DBus.Protocol" Version="0.94.2" />
-        <PackageReference Include="NAudio" Version="2.2.1" />
+        <PackageReference Include="System.Security.Cryptography.Xml" Version="10.0.13" />
+    </ItemGroup>
+    <!-- 目标框架选择 Windows 音频 API，并匹配入口的 DirectML 版本。 -->
+    <ItemGroup Condition="$([MSBuild]::GetTargetPlatformIdentifier('$(TargetFramework)')) == 'windows'">
+        <PackageReference Include="NAudio.Wasapi" Version="2.2.1" />
+        <PackageReference Include="Microsoft.ML.OnnxRuntime.Managed" Version="1.24.4" />
+    </ItemGroup>
+    <ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">
+        <PackageReference Include="Microsoft.ML.OnnxRuntime.Managed" Version="1.29.0" />
     </ItemGroup>
 </Project>

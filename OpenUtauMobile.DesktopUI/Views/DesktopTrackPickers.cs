@@ -158,29 +158,13 @@ namespace OpenUtauMobile.DesktopUI.Views
             flyout.ShowAt(anchor);
             return result.Task;
         }
-        public static Task<string?> PickRendererAsync(string[] names)
-        {
-            if (Anchor is not { } anchor) return Task.FromResult<string?>(null);
-            TaskCompletionSource<string?> result = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            MenuFlyout flyout = new();
-            foreach (string name in names)
-            {
-                MenuItem item = new() { Header = name };
-                item.Click += (_, _) => { result.TrySetResult(name); flyout.Hide(); };
-                flyout.Items.Add(item);
-            }
-            flyout.Closed += (_, _) => result.TrySetResult(null);
-            FlyoutBase.GetAttachedFlyout(anchor)?.Hide();
-            FlyoutBase.SetAttachedFlyout(anchor, flyout);
-            flyout.ShowAt(anchor);
-            return result.Task;
-        }
         public static Task<PhonemizerPickerResult?> PickPhonemizerAsync(PhonemizerPickerRequest request)
         {
             if (request.Anchor is not { } anchor || TopLevel.GetTopLevel(anchor) == null || request.CancellationToken.IsCancellationRequested)
                 return Task.FromResult<PhonemizerPickerResult?>(null);
             TaskCompletionSource<PhonemizerPickerResult?> result = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            PhonemizerFactory[] factories = PhonemizerFactory.GetAll();
+            PhonemizerFactory[] factories = request.AllowTrackDefault
+                ? NotePhonemizerResolver.GetSelectableFactories() : PhonemizerFactory.GetAll();
             TextBox search = new() { Name = "DesktopPhonemizerSearch", MinWidth = 280 };
             search.Bind(TextBox.PlaceholderTextProperty, search.GetResourceObservable("Desktop.Search"));
             ComboBox language = new() { ItemsSource = new[] { OpenUtauMobile.Helpers.L.S("Desktop.AllLanguages") }.Concat(factories.Select(f => f.language ?? "").Distinct().OrderBy(s => s)).ToArray(), SelectedIndex = 0, HorizontalAlignment = HorizontalAlignment.Stretch };
@@ -254,7 +238,9 @@ namespace OpenUtauMobile.DesktopUI.Views
                 try
                 {
                     list.ItemsSource = items;
-                    list.SelectedItem = items.OfType<PhonemizerFactory>().FirstOrDefault(factory => factory.name == request.CurrentName || factory.type.FullName == request.CurrentName);
+                    list.SelectedItem = request.AllowTrackDefault
+                        ? NotePhonemizerResolver.Resolve(request.CurrentName)
+                        : PhonemizerFactory.Get(request.CurrentName ?? string.Empty);
                     bool hasFactories = items.OfType<PhonemizerFactory>().Any();
                     bool hasChoices = items.Any(item => item is PhonemizerFactory or PhonemizerTrackDefault);
                     list.IsVisible = hasChoices;
@@ -264,7 +250,7 @@ namespace OpenUtauMobile.DesktopUI.Views
             }
             static int RecentRank(PhonemizerFactory factory)
             {
-                int index = Preferences.Default.RecentPhonemizers.IndexOf(factory.type.FullName ?? "");
+                int index = Preferences.Default.RecentPhonemizers.IndexOf(factory.Id);
                 return index >= 0 && index < 10 ? index : int.MaxValue;
             }
             search.TextChanged += (_, _) => Refresh(); language.SelectionChanged += (_, _) => Refresh();

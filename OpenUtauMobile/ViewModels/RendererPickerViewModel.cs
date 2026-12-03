@@ -39,7 +39,7 @@ public class RendererPickerViewModel : PopupViewModelBase, ICmdSubscriber, IDisp
     private bool _disposed;
 
     public string TrackName => _track.TrackName;
-    public string SingerName => _singer?.Name ?? string.Empty;
+    public string SingerName => _singer?.LocalizedName ?? string.Empty;
     public string OriginalRenderer => _original.renderer ?? string.Empty;
     public ObservableCollectionExtended<string> Renderers { get; } = [];
     [Reactive] public IReadOnlyList<string> Resamplers { get; private set; } = [];
@@ -94,7 +94,7 @@ public class RendererPickerViewModel : PopupViewModelBase, ICmdSubscriber, IDisp
         _originalGraph = track.ExpressionGraph;
         if (_original.renderer != null)
             _graphDrafts[RendererRegistry.GetExpressionGraphSlot(_original.renderer)] = _originalGraph;
-        if (_singer is { Found: true }) Renderers.Load(RendererRegistry.GetSupportedRenderers(_singer.SingerType));
+        if (_singer is { Found: true }) Renderers.Load(Services.ExternalSingerPluginService.GetSupportedRenderers(_singer));
         _selectedRenderer = _original.renderer != null && Renderers.Contains(_original.renderer) ? _original.renderer : null;
         _selectedResampler = _original.resampler;
         _selectedWavtool = _original.wavtool;

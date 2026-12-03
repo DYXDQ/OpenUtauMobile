@@ -11,13 +11,16 @@ namespace OpenUtauMobile.Controls
     {
         public Grid LayoutGrid => PART_PianoRollGrid;
         public NotesCanvas NotesCanvas => NotesInputCanvas;
+        /// <summary>待确认音符的入口，供页级输入绑定识别占位框内部点击。</summary>
+        public Button NoteCreationPreview => NoteCreationPreviewButton;
         public Border Ruler => PianoInputRuler;
         public PhonemeParamPanel ParameterPanel => PhonemeParamPanel;
         private bool _desktopResizeGrip;
         private bool _panelClampQueued;
         public void SetDesktopChrome(Control? resizeGrip = null)
         {
-            FloatingActions.IsVisible = false;
+            // 可见性绑定了 IsVoiceMode，直接设为隐藏会在切换人声模式时被绑定恢复；桌面改由右键菜单提供，直接移出视觉树。
+            if (FloatingActions.Parent is Panel host) host.Children.Remove(FloatingActions);
             if (resizeGrip == null) return;
             _desktopResizeGrip = true;
             PhonemeSplitHandle.Height = 6;
